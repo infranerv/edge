@@ -43,8 +43,7 @@ jobs:
         with:
           components: rust-src
       - name: Type-check kernel eBPF probes
-        run: |
-          cargo check \
-            --manifest-path crates/infranerv-ebpf/Cargo.toml \
-            --target bpfel-unknown-none \
-            -Z build-std=core
+        working-directory: crates/infranerv-ebpf
+        env:
+          RUSTUP_TOOLCHAIN: nightly
+        run: cargo check --target bpfel-unknown-none -Z build-std=core
