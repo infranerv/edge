@@ -144,7 +144,7 @@ enum Commands {
         /// Kill lingering processes in the session cgroup via cgroup.kill after root exits.
         #[arg(long)]
         kill_on_exit: bool,
-        /// Keep root UID/GID for the traced child instead of dropping to SUDO_UID:SUDO_GID.
+        /// Explicitly allow running the traced child as UID/GID 0 (required when running as root without SUDO_UID/SUDO_GID).
         #[arg(long)]
         keep_root: bool,
         #[command(flatten)]
@@ -155,9 +155,18 @@ enum Commands {
         /// Enforce Landlock ABI v4+ outbound TCP port allowlist (denies all ports except --allow-tcp-port).
         #[arg(long)]
         landlock_block_tcp: bool,
-        /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach and exit 2.
+        /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach or truncated path and exit 2.
         #[arg(long)]
         freeze_on_policy: bool,
+        /// Also freeze on eBPF path/address read_err=true events (may false-positive on cold glibc userspace pages like locale-archive).
+        #[arg(long)]
+        freeze_on_read_err: bool,
+        /// Reactively freeze the session cgroup if the eBPF ring buffer drops events and exit 2.
+        #[arg(long)]
+        freeze_on_drop: bool,
+        /// Fail with exit code 3 if the eBPF ring buffer drops any events during the trace.
+        #[arg(long)]
+        strict: bool,
         /// Command and arguments to trace.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -329,6 +338,9 @@ fn try_main() -> Result<ExitCode> {
             landlock,
             landlock_block_tcp,
             freeze_on_policy,
+            freeze_on_read_err,
+            freeze_on_drop,
+            strict,
             command,
         } => {
             let launch = (|| -> anyhow::Result<_> {
@@ -385,6 +397,8 @@ fn try_main() -> Result<ExitCode> {
                     keep_root,
                     landlock: landlock_cfg,
                     freeze_policy,
+                    freeze_on_drop,
+                    freeze_on_read_err,
                 };
 
                 let run_res = run_trace(&cfg, |redacted| {
@@ -538,12 +552,24 @@ fn try_main() -> Result<ExitCode> {
             if let Some(path) = output {
                 eprintln!("events written to: {}", path.display());
             }
+            if summary.read_err_count > 0 {
+                eprintln!(
+                    "warning: {} event(s) had unreadable kernel pointers (read_err=true); pass --freeze-on-read-err to freeze on them",
+                    summary.read_err_count
+                );
+            }
             if let Some(warn) = summary.cleanup_warning {
                 eprintln!("warning: {warn}");
             }
 
             if summary.freeze_event.is_some() {
                 return Ok(ExitCode::from(2));
+            }
+            if strict && dropped_total > 0 {
+                eprintln!(
+                    "error: telemetry ring buffer dropped {dropped_total} event(s) in --strict mode"
+                );
+                return Ok(ExitCode::from(3));
             }
             let code = u8::try_from(summary.exit_code.clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))

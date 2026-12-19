@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -52,6 +52,8 @@ pub struct TraceConfig {
     pub keep_root: bool,
     pub landlock: Option<LandlockConfig>,
     pub freeze_policy: Option<CompiledPolicy>,
+    pub freeze_on_drop: bool,
+    pub freeze_on_read_err: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +77,7 @@ pub struct TraceSummary {
     pub events_captured: usize,
     pub by_kind: BTreeMap<String, usize>,
     pub freeze_event: Option<FreezeRecord>,
+    pub read_err_count: u64,
     pub cleanup_warning: Option<String>,
 }
 
@@ -184,15 +187,72 @@ struct TraceState {
 fn match_freeze_trigger(
     policy: &CompiledPolicy,
     ev: &EventEnvelope,
+    freeze_on_read_err: bool,
 ) -> Option<(&'static str, String)> {
     match ev.kind.as_str() {
+        "proc.exec" => {
+            if policy.canary_paths.is_empty() && policy.allowed_execs.is_empty() {
+                return None;
+            }
+            let target = ev
+                .payload
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("<unreadable>");
+            if freeze_on_read_err
+                && ev.payload.get("read_err").and_then(Value::as_bool) == Some(true)
+            {
+                return Some(("exec_path_read_error_fail_closed", target.to_string()));
+            }
+            if ev.payload.get("truncated").and_then(Value::as_bool) == Some(true) {
+                return Some(("exec_path_truncated_fail_closed", target.to_string()));
+            }
+            None
+        }
         "file.open" => {
-            let path = ev.payload.get("path").and_then(Value::as_str)?;
+            let path = ev.payload.get("path").and_then(Value::as_str).unwrap_or("");
+            if !policy.canary_paths.is_empty() {
+                let target = if path.is_empty() {
+                    "<unreadable>"
+                } else {
+                    path
+                };
+                if freeze_on_read_err
+                    && ev.payload.get("read_err").and_then(Value::as_bool) == Some(true)
+                {
+                    return Some(("path_read_error_fail_closed", target.to_string()));
+                }
+                if ev.payload.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    return Some(("path_truncated_fail_closed", target.to_string()));
+                }
+            }
+            if path.is_empty() {
+                return None;
+            }
             policy.match_canary_path(path)?;
             Some(("canary_path_access", path.to_string()))
         }
         "net.connect" => {
-            let dst_addr = ev.payload.get("dst_addr").and_then(Value::as_str)?;
+            let dst_addr = ev
+                .payload
+                .get("dst_addr")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if freeze_on_read_err
+                && !policy.denied_cidrs.is_empty()
+                && ev.payload.get("read_err").and_then(Value::as_bool) == Some(true)
+            {
+                let target = if dst_addr.is_empty() {
+                    "<unreadable>"
+                } else {
+                    dst_addr
+                };
+                return Some(("net_addr_read_error_fail_closed", target.to_string()));
+            }
+            if dst_addr.is_empty() {
+                return None;
+            }
             policy.match_denied_ip(dst_addr)?;
             let target = match ev.payload.get("dst_port").and_then(Value::as_u64) {
                 Some(port) => format!("{dst_addr}:{port}"),
@@ -248,10 +308,11 @@ where
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_pid: u32 = 0;
     let mut freeze_event: Option<FreezeRecord> = None;
+    let mut read_err_count: u64 = 0;
 
     let command = &cfg.command;
     let stdout_to_stderr = cfg.child_stdout_to_stderr;
-    let drop_ids = resolve_sudo_ids(cfg.keep_root);
+    let drop_ids = resolve_sudo_ids(cfg.keep_root)?;
 
     let events_captured = run_probe_session(
         &probe_cfg,
@@ -319,11 +380,27 @@ where
         |ev| {
             let raw_ev = ev.as_event();
             *by_kind.entry(raw_ev.kind.clone()).or_insert(0) += 1;
+            if raw_ev.payload.get("read_err").and_then(Value::as_bool) == Some(true) {
+                read_err_count = read_err_count.saturating_add(1);
+            }
 
-            if let Some(policy) = &cfg.freeze_policy
-                && freeze_event.is_none()
-                && let Some((rule, target)) = match_freeze_trigger(policy, raw_ev)
-            {
+            let freeze_hit = if freeze_event.is_none() {
+                if cfg.freeze_on_drop && raw_ev.kind == "telemetry.events_dropped" {
+                    let delta = raw_ev
+                        .payload
+                        .get("dropped_delta")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    (delta > 0).then(|| ("telemetry_events_dropped", format!("dropped={delta}")))
+                } else {
+                    cfg.freeze_policy.as_ref().and_then(|policy| {
+                        match_freeze_trigger(policy, raw_ev, cfg.freeze_on_read_err)
+                    })
+                }
+            } else {
+                None
+            };
+            if let Some((rule, target)) = freeze_hit {
                 let triggered_at_mono_ns = raw_ev.t_mono_ns.parse::<u64>().unwrap_or(0);
                 let (frozen_confirmed, freeze_error) = match cg_guard.freeze() {
                     Ok(ok) => (ok, None),
@@ -403,6 +480,7 @@ where
         events_captured: events_captured.max(by_kind.values().copied().sum()),
         by_kind,
         freeze_event,
+        read_err_count,
         cleanup_warning,
     })
 }
@@ -413,20 +491,158 @@ struct DropIds {
     gid: libc::gid_t,
 }
 
-fn resolve_sudo_ids(keep_root: bool) -> Option<DropIds> {
-    if keep_root {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetUserInfo {
+    user: OsString,
+    home: OsString,
+    shell: OsString,
+}
+
+fn resolve_drop_ids(
+    keep_root: bool,
+    euid: libc::uid_t,
+    sudo_uid: Option<&str>,
+    sudo_gid: Option<&str>,
+) -> Result<Option<DropIds>, SensorError> {
+    if euid != 0 || keep_root {
+        return Ok(None);
     }
+    let uid_raw = sudo_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SensorError::Callback(
+            "refusing to run traced child as root without SUDO_UID (pass --keep-root to override)"
+                .to_string(),
+        )
+        })?;
+    let gid_raw = sudo_gid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            SensorError::Callback(
+            "refusing to run traced child as root without SUDO_GID (pass --keep-root to override)"
+                .to_string(),
+        )
+        })?;
+    let uid: libc::uid_t = uid_raw.parse().map_err(|_| {
+        SensorError::Callback(format!(
+            "invalid SUDO_UID '{uid_raw}' (pass --keep-root to override)"
+        ))
+    })?;
+    let gid: libc::gid_t = gid_raw.parse().map_err(|_| {
+        SensorError::Callback(format!(
+            "invalid SUDO_GID '{gid_raw}' (pass --keep-root to override)"
+        ))
+    })?;
+    if uid == 0 || gid == 0 {
+        return Err(SensorError::Callback(
+            "refusing to run traced child with root UID/GID 0 from SUDO_UID/SUDO_GID (pass --keep-root to override)"
+                .to_string(),
+        ));
+    }
+    Ok(Some(DropIds { uid, gid }))
+}
+
+fn resolve_sudo_ids(keep_root: bool) -> Result<Option<DropIds>, SensorError> {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
-        return None;
+    let euid = unsafe { libc::geteuid() };
+    let sudo_uid = std::env::var("SUDO_UID").ok();
+    let sudo_gid = std::env::var("SUDO_GID").ok();
+    resolve_drop_ids(keep_root, euid, sudo_uid.as_deref(), sudo_gid.as_deref())
+}
+
+fn lookup_passwd_user(uid: libc::uid_t) -> Option<TargetUserInfo> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` are valid writable buffers for `getpwuid_r`.
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        // SAFETY: `getpwuid_r` succeeded and populated `pwd` with strings inside `buf`.
+        let entry = unsafe { pwd.assume_init_ref() };
+        let copy_field = |ptr: *const libc::c_char| -> OsString {
+            if ptr.is_null() {
+                return OsString::new();
+            }
+            // SAFETY: non-null passwd string pointers reference NUL-terminated bytes in `buf`.
+            let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec();
+            OsString::from_vec(bytes)
+        };
+        return Some(TargetUserInfo {
+            user: copy_field(entry.pw_name),
+            home: copy_field(entry.pw_dir),
+            shell: copy_field(entry.pw_shell),
+        });
     }
-    let uid: libc::uid_t = std::env::var("SUDO_UID").ok()?.trim().parse().ok()?;
-    let gid: libc::gid_t = std::env::var("SUDO_GID").ok()?.trim().parse().ok()?;
-    if uid == 0 {
-        return None;
+}
+
+fn build_child_env<I>(
+    parent_vars: I,
+    session_id: Ulid,
+    dropping: bool,
+    target_user: Option<&TargetUserInfo>,
+) -> Result<Vec<CString>, SensorError>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut c_env = Vec::new();
+    for (k, v) in parent_vars {
+        let kb = k.as_bytes();
+        let allow = matches!(kb, b"PATH" | b"LANG" | b"TERM" | b"TZ")
+            || kb.starts_with(b"LC_")
+            || (!dropping && matches!(kb, b"HOME" | b"USER" | b"LOGNAME" | b"SHELL" | b"TMPDIR"));
+        if !allow {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(kb.len() + 1 + v.as_bytes().len());
+        entry.extend_from_slice(kb);
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cstr) = CString::new(entry) {
+            c_env.push(cstr);
+        }
     }
-    Some(DropIds { uid, gid })
+    if dropping && let Some(info) = target_user {
+        for (key, val) in [
+            (&b"HOME"[..], &info.home),
+            (&b"USER"[..], &info.user),
+            (&b"LOGNAME"[..], &info.user),
+            (&b"SHELL"[..], &info.shell),
+        ] {
+            if val.is_empty() {
+                continue;
+            }
+            let mut entry = Vec::with_capacity(key.len() + 1 + val.as_bytes().len());
+            entry.extend_from_slice(key);
+            entry.push(b'=');
+            entry.extend_from_slice(val.as_bytes());
+            if let Ok(cstr) = CString::new(entry) {
+                c_env.push(cstr);
+            }
+        }
+    }
+    c_env.push(
+        CString::new(format!("INFRANERV_SESSION_ID={session_id}"))
+            .map_err(|_| SensorError::Callback("session_id contains NUL byte".into()))?,
+    );
+    Ok(c_env)
 }
 
 fn spawn_gated_child(
@@ -450,24 +666,14 @@ fn spawn_gated_child(
     let mut arg_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
     arg_ptrs.push(std::ptr::null());
 
-    // Build envp in the parent before fork() so the child stays async-signal-safe.
-    let mut c_env: Vec<CString> = Vec::new();
-    for (k, v) in std::env::vars_os() {
-        if k.as_bytes() == b"INFRANERV_SESSION_ID" {
-            continue;
-        }
-        let mut entry = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
-        entry.extend_from_slice(k.as_bytes());
-        entry.push(b'=');
-        entry.extend_from_slice(v.as_bytes());
-        if let Ok(cstr) = CString::new(entry) {
-            c_env.push(cstr);
-        }
-    }
-    c_env.push(
-        CString::new(format!("INFRANERV_SESSION_ID={session_id}"))
-            .map_err(|_| SensorError::Callback("session_id contains NUL byte".into()))?,
-    );
+    // Build scrubbed envp in the parent before fork() so the child stays async-signal-safe.
+    let target_user = drop_ids.and_then(|ids| lookup_passwd_user(ids.uid));
+    let c_env = build_child_env(
+        std::env::vars_os(),
+        session_id,
+        drop_ids.is_some(),
+        target_user.as_ref(),
+    )?;
     let mut env_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
     env_ptrs.push(std::ptr::null());
 
@@ -565,6 +771,24 @@ unsafe fn child_entry(
                 }
                 libc::_exit(126);
             }
+        }
+
+        if libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ) != 0
+        {
+            let errno = *libc::__errno_location();
+            let buf = errno.to_ne_bytes();
+            let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
+            let _ = libc::close(pipes.err_wr);
+            if ruleset_fd >= 0 {
+                let _ = libc::close(ruleset_fd);
+            }
+            libc::_exit(126);
         }
 
         if ruleset_fd >= 0
@@ -710,5 +934,170 @@ mod tests {
         assert!(sh.is_file());
         let explicit = resolve_executable("/bin/echo").expect("explicit path");
         assert_eq!(explicit, PathBuf::from("/bin/echo"));
+    }
+}
+
+#[cfg(test)]
+mod sprint2_pr1_tests {
+    use super::*;
+    use infranerv_protocol::policy::PolicySpec;
+    use infranerv_protocol::{ActorRef, EventSource, EvidenceGrade, SCHEMA_EVENT_V1};
+    use serde_json::json;
+
+    fn sample_env(kind: &str, payload: Value) -> EventEnvelope {
+        EventEnvelope {
+            schema: SCHEMA_EVENT_V1.to_string(),
+            event_id: Ulid::generate(),
+            session_id: Ulid::generate(),
+            host_id: "test-host".to_string(),
+            seq: 1,
+            t_mono_ns: "1".to_string(),
+            t_wall: "2026-12-20T00:00:00Z".to_string(),
+            source: EventSource::Ebpf,
+            grade: EvidenceGrade::KernelVerified,
+            actor: ActorRef {
+                kind: "process".to_string(),
+                id: "pid:1".to_string(),
+            },
+            proc: None,
+            kind: kind.to_string(),
+            payload,
+            redactions: Vec::new(),
+            ext: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_drop_ids_fails_closed_for_root() {
+        assert!(resolve_drop_ids(false, 1000, None, None).unwrap().is_none());
+        assert!(resolve_drop_ids(true, 0, None, None).unwrap().is_none());
+        assert!(resolve_drop_ids(false, 0, None, None).is_err());
+        assert!(resolve_drop_ids(false, 0, Some("1000"), None).is_err());
+        assert!(resolve_drop_ids(false, 0, Some("bad"), Some("1000")).is_err());
+        assert!(resolve_drop_ids(false, 0, Some("0"), Some("1000")).is_err());
+        assert!(resolve_drop_ids(false, 0, Some("1000"), Some("0")).is_err());
+        let ids = resolve_drop_ids(false, 0, Some("1000"), Some("1001"))
+            .unwrap()
+            .expect("expected drop ids");
+        assert_eq!(ids.uid, 1000);
+        assert_eq!(ids.gid, 1001);
+    }
+
+    #[test]
+    fn build_child_env_scrubs_secrets_and_root_home() {
+        let sid = Ulid::generate();
+        let parent = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
+            (OsString::from("SUDO_COMMAND"), OsString::from("/bin/id")),
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+            (OsString::from("OPENAI_API_KEY"), OsString::from("sk-test")),
+            (OsString::from("HOME"), OsString::from("/root")),
+            (OsString::from("USER"), OsString::from("root")),
+            (OsString::from("TMPDIR"), OsString::from("/root/tmp")),
+            (
+                OsString::from("INFRANERV_SESSION_ID"),
+                OsString::from("old"),
+            ),
+        ];
+        let target = TargetUserInfo {
+            user: OsString::from("nerv"),
+            home: OsString::from("/home/nerv"),
+            shell: OsString::from("/bin/bash"),
+        };
+        let env: Vec<String> = build_child_env(parent, sid, true, Some(&target))
+            .unwrap()
+            .into_iter()
+            .map(|c| c.into_string().unwrap())
+            .collect();
+        assert!(env.contains(&"PATH=/usr/bin:/bin".to_string()));
+        assert!(env.contains(&"LC_ALL=C.UTF-8".to_string()));
+        assert!(env.contains(&"HOME=/home/nerv".to_string()));
+        assert!(env.contains(&"USER=nerv".to_string()));
+        assert!(env.contains(&"LOGNAME=nerv".to_string()));
+        assert!(env.contains(&"SHELL=/bin/bash".to_string()));
+        assert!(env.contains(&format!("INFRANERV_SESSION_ID={sid}")));
+        assert!(!env.iter().any(|e| e.starts_with("SUDO_")));
+        assert!(!env.iter().any(|e| e.starts_with("LD_PRELOAD=")));
+        assert!(!env.iter().any(|e| e.starts_with("OPENAI_API_KEY=")));
+        assert!(!env.iter().any(|e| e.starts_with("TMPDIR=")));
+        assert!(!env.contains(&"HOME=/root".to_string()));
+        assert!(!env.contains(&"USER=root".to_string()));
+    }
+
+    #[test]
+    fn build_child_env_drops_root_identity_without_passwd_entry() {
+        let sid = Ulid::generate();
+        let parent = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (OsString::from("HOME"), OsString::from("/root")),
+            (OsString::from("USER"), OsString::from("root")),
+        ];
+        let env: Vec<String> = build_child_env(parent, sid, true, None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.into_string().unwrap())
+            .collect();
+        assert!(env.contains(&"PATH=/usr/bin".to_string()));
+        assert!(!env.iter().any(|e| e.starts_with("HOME=")));
+        assert!(!env.iter().any(|e| e.starts_with("USER=")));
+    }
+
+    #[test]
+    fn match_freeze_trigger_fails_closed_on_blind_spots() {
+        let canary_policy = PolicySpec {
+            canary_paths: vec!["/tmp/canary".to_string()],
+            ..PolicySpec::default()
+        }
+        .compile()
+        .unwrap();
+        let net_policy = PolicySpec {
+            denied_cidrs: vec!["10.0.0.0/8".to_string()],
+            ..PolicySpec::default()
+        }
+        .compile()
+        .unwrap();
+
+        let trunc_open = sample_env(
+            "file.open",
+            json!({"path": "/tmp/long...", "truncated": true, "read_err": false}),
+        );
+        assert_eq!(
+            match_freeze_trigger(&canary_policy, &trunc_open, false).map(|(r, _)| r),
+            Some("path_truncated_fail_closed")
+        );
+        assert_eq!(match_freeze_trigger(&net_policy, &trunc_open, false), None);
+
+        let err_open = sample_env(
+            "file.open",
+            json!({"path": "", "truncated": false, "read_err": true}),
+        );
+        assert_eq!(match_freeze_trigger(&canary_policy, &err_open, false), None);
+        assert_eq!(
+            match_freeze_trigger(&canary_policy, &err_open, true).map(|(r, _)| r),
+            Some("path_read_error_fail_closed")
+        );
+
+        let trunc_exec = sample_env(
+            "proc.exec",
+            json!({"filename": "/tmp/deep/bin", "truncated": true, "read_err": false}),
+        );
+        assert_eq!(
+            match_freeze_trigger(&canary_policy, &trunc_exec, false).map(|(r, _)| r),
+            Some("exec_path_truncated_fail_closed")
+        );
+
+        let err_net = sample_env("net.connect", json!({"dst_addr": "", "read_err": true}));
+        assert_eq!(match_freeze_trigger(&net_policy, &err_net, false), None);
+        assert_eq!(
+            match_freeze_trigger(&net_policy, &err_net, true).map(|(r, _)| r),
+            Some("net_addr_read_error_fail_closed")
+        );
+
+        let ok_open = sample_env(
+            "file.open",
+            json!({"path": "/tmp/safe", "truncated": false, "read_err": false}),
+        );
+        assert_eq!(match_freeze_trigger(&canary_policy, &ok_open, true), None);
     }
 }
