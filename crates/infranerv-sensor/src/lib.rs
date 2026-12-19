@@ -4,15 +4,17 @@ pub mod trace;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aya::Ebpf;
-use aya::maps::{Array, HashMap, RingBuf};
+use aya::maps::{Array, HashMap, PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
 use infranerv_ebpf_common::{
-    AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, EVENT_KIND_EXEC,
-    EVENT_KIND_FILE_OPEN, EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, FILTER_MODE_CGROUP_ALLOWLIST,
+    AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, DROP_IDX_EXEC,
+    DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT, EVENT_KIND_EXEC, EVENT_KIND_FILE_OPEN,
+    EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, FILTER_MODE_CGROUP_ALLOWLIST, RING_BUF_BYTES,
     RawEbpfEvent,
 };
 use infranerv_protocol::redact::{BaselineRedactor, RedactedEvent};
@@ -173,6 +175,14 @@ where
         name: "EVENTS",
         source: Box::new(source),
     })?;
+    let dropped_map = ebpf
+        .take_map("DROPPED")
+        .ok_or(SensorError::MissingMap("DROPPED"))?;
+    let dropped: PerCpuArray<_, u64> =
+        PerCpuArray::try_from(dropped_map).map_err(|source| SensorError::Map {
+            name: "DROPPED",
+            source: Box::new(source),
+        })?;
 
     on_ready()?;
 
@@ -180,10 +190,13 @@ where
     let host_id = read_host_id();
     let mut seq: u64 = 0;
     let mut emitted: usize = 0;
+    let mut last_dropped = [0u64; 3];
     let event_size = std::mem::size_of::<RawEbpfEvent>();
+    let ring_fd = ring_buf.as_raw_fd();
 
     loop {
         let mut saw_event = false;
+        let mut batch_count: usize = 0;
         while let Some(item) = ring_buf.next() {
             if item.len() < event_size {
                 continue;
@@ -194,20 +207,68 @@ where
             let envelope = raw_to_envelope(&raw, session_id, &host_id, seq);
             let redacted = envelope.finalize(&BaselineRedactor)?;
             emitted += 1;
+            batch_count += 1;
             saw_event = true;
 
             if !on_event(&redacted) {
                 return Ok(emitted);
             }
             if cfg.max_events > 0 && emitted >= cfg.max_events {
+                let _ = flush_dropped_events(
+                    &dropped,
+                    &mut last_dropped,
+                    session_id,
+                    &host_id,
+                    &mut seq,
+                    &mut on_event,
+                )?;
                 return Ok(emitted);
             }
+            if batch_count >= 4096 {
+                batch_count = 0;
+                if !flush_dropped_events(
+                    &dropped,
+                    &mut last_dropped,
+                    session_id,
+                    &host_id,
+                    &mut seq,
+                    &mut on_event,
+                )? {
+                    return Ok(emitted);
+                }
+            }
+        }
+        if !flush_dropped_events(
+            &dropped,
+            &mut last_dropped,
+            session_id,
+            &host_id,
+            &mut seq,
+            &mut on_event,
+        )? {
+            return Ok(emitted);
         }
         if !saw_event {
             if should_stop() {
+                let _ = flush_dropped_events(
+                    &dropped,
+                    &mut last_dropped,
+                    session_id,
+                    &host_id,
+                    &mut seq,
+                    &mut on_event,
+                )?;
                 return Ok(emitted);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let mut pfd = libc::pollfd {
+                fd: ring_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid stack pollfd referencing the open ring buffer descriptor.
+            unsafe {
+                libc::poll(&mut pfd, 1, 2);
+            }
         }
     }
 }
@@ -303,6 +364,97 @@ fn raw_to_envelope(raw: &RawEbpfEvent, session_id: Ulid, host_id: &str, seq: u64
         redactions: Vec::new(),
         ext: BTreeMap::new(),
     }
+}
+
+fn read_dropped_counts<T: std::borrow::Borrow<aya::maps::MapData>>(
+    map: &PerCpuArray<T, u64>,
+) -> [u64; 3] {
+    let idxs = [DROP_IDX_EXEC, DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT];
+    let mut out = [0u64; 3];
+    for (i, idx) in idxs.iter().enumerate() {
+        if let Ok(vals) = map.get(idx, 0) {
+            out[i] = vals.iter().copied().fold(0u64, u64::saturating_add);
+        }
+    }
+    out
+}
+
+fn flush_dropped_events<T, F>(
+    map: &PerCpuArray<T, u64>,
+    last: &mut [u64; 3],
+    session_id: Ulid,
+    host_id: &str,
+    seq: &mut u64,
+    on_event: &mut F,
+) -> Result<bool, SensorError>
+where
+    T: std::borrow::Borrow<aya::maps::MapData>,
+    F: FnMut(&RedactedEvent) -> bool,
+{
+    let cur = read_dropped_counts(map);
+    let delta = [
+        cur[0].saturating_sub(last[0]),
+        cur[1].saturating_sub(last[1]),
+        cur[2].saturating_sub(last[2]),
+    ];
+    let delta_total = delta[0].saturating_add(delta[1]).saturating_add(delta[2]);
+    if delta_total == 0 {
+        return Ok(true);
+    }
+    *last = cur;
+    let total = cur[0].saturating_add(cur[1]).saturating_add(cur[2]);
+    *seq = seq.saturating_add(1);
+    let env = EventEnvelope {
+        schema: SCHEMA_EVENT_V1.to_string(),
+        event_id: Ulid::generate(),
+        session_id,
+        host_id: host_id.to_string(),
+        seq: *seq,
+        t_mono_ns: monotonic_ns().to_string(),
+        t_wall: now_rfc3339_utc(),
+        source: EventSource::Ebpf,
+        grade: EvidenceGrade::KernelVerified,
+        actor: ActorRef {
+            kind: "process".to_string(),
+            id: format!("pid:{}", std::process::id()),
+        },
+        proc: None,
+        kind: "telemetry.events_dropped".to_string(),
+        payload: json!({
+            "dropped_delta": delta_total,
+            "dropped_total": total,
+            "by_probe": {
+                "exec": delta[0],
+                "file_open": delta[1],
+                "net_connect": delta[2],
+            },
+            "by_probe_total": {
+                "exec": cur[0],
+                "file_open": cur[1],
+                "net_connect": cur[2],
+            },
+            "ring_buf_bytes": RING_BUF_BYTES,
+        }),
+        redactions: Vec::new(),
+        ext: BTreeMap::new(),
+    };
+    let redacted = env.finalize(&BaselineRedactor)?;
+    Ok(on_event(&redacted))
+}
+
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid writable timespec pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as u64)
 }
 
 fn cstr_prefix_lossy(buf: &[u8]) -> String {

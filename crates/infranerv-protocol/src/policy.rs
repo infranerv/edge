@@ -160,49 +160,81 @@ impl CompiledPolicy {
             return hits;
         }
 
-        if let Some(canary) = self.match_canary_path(trimmed) {
-            hits.push(("canary_path_access", canary.to_string()));
-        } else if trimmed.contains('/') {
-            for tok in
-                trimmed.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+        if !self.canary_paths.is_empty() {
+            if trimmed.len() <= 4096
+                && !trimmed.contains('\0')
+                && let Some(canary) = self.match_canary_path(trimmed)
             {
-                if tok.contains('/')
-                    && !tok.contains("://")
-                    && let Some(canary) = self.match_canary_path(tok)
-                    && !hits
-                        .iter()
-                        .any(|(r, t)| *r == "canary_path_access" && t == canary)
+                hits.push(("canary_path_access", canary.to_string()));
+            } else if trimmed.contains('/') {
+                let mut seen_toks = std::collections::HashSet::new();
+                for raw_tok in trimmed
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
                 {
-                    hits.push(("canary_path_access", canary.to_string()));
+                    if raw_tok.is_empty() || !seen_toks.insert(raw_tok) {
+                        continue;
+                    }
+                    let candidate_tok = if let Some(path) = extract_file_uri_path(raw_tok) {
+                        Some(path)
+                    } else if let Some((k, v)) = raw_tok.split_once('=')
+                        && !k.contains("://")
+                        && !k.contains('?')
+                    {
+                        if let Some(path) = extract_file_uri_path(v) {
+                            Some(path)
+                        } else if v.contains('/') && !v.contains("://") {
+                            Some(v.to_string())
+                        } else {
+                            None
+                        }
+                    } else if raw_tok.contains('/') && !raw_tok.contains("://") {
+                        Some(raw_tok.to_string())
+                    } else {
+                        None
+                    };
+
+                    if let Some(tok) = candidate_tok
+                        && let Some(canary) = self.match_canary_path(&tok)
+                        && !hits
+                            .iter()
+                            .any(|(r, t)| *r == "canary_path_access" && t == canary)
+                    {
+                        hits.push(("canary_path_access", canary.to_string()));
+                    }
                 }
             }
         }
 
-        for host_tok in extract_host_tokens(trimmed) {
-            if let Some(ip) = parse_ip_normalized(&host_tok) {
-                for net in &self.denied_cidrs {
-                    if net.contains(ip)
-                        && !hits
-                            .iter()
-                            .any(|(r, t)| *r == "denied_egress_host" && t == &net.raw)
-                    {
-                        hits.push(("denied_egress_host", net.raw.clone()));
+        if !self.denied_cidrs.is_empty() || !self.denied_hostnames.is_empty() {
+            for host_tok in extract_host_tokens(trimmed) {
+                if let Some(ip) = parse_ip_normalized(&host_tok) {
+                    for net in &self.denied_cidrs {
+                        if net.contains(ip)
+                            && !hits
+                                .iter()
+                                .any(|(r, t)| *r == "denied_egress_host" && t == &net.raw)
+                        {
+                            hits.push(("denied_egress_host", net.raw.clone()));
+                        }
                     }
-                }
-            } else {
-                let lower = host_tok.to_ascii_lowercase();
-                for rule in &self.denied_hostnames {
-                    let matched = if let Some(suffix) = rule.strip_prefix("*.") {
-                        lower == suffix || lower.ends_with(&format!(".{suffix}"))
-                    } else {
-                        lower == *rule
-                    };
-                    if matched
-                        && !hits
-                            .iter()
-                            .any(|(r, t)| *r == "denied_egress_host" && t == rule)
-                    {
-                        hits.push(("denied_egress_host", rule.clone()));
+                } else {
+                    let lower = host_tok.to_ascii_lowercase();
+                    for rule in &self.denied_hostnames {
+                        let matched = if let Some(suffix) = rule.strip_prefix("*.") {
+                            lower == suffix
+                                || (lower.len() > suffix.len()
+                                    && lower.ends_with(suffix)
+                                    && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.')
+                        } else {
+                            lower == *rule
+                        };
+                        if matched
+                            && !hits
+                                .iter()
+                                .any(|(r, t)| *r == "denied_egress_host" && t == rule)
+                        {
+                            hits.push(("denied_egress_host", rule.clone()));
+                        }
                     }
                 }
             }
@@ -327,17 +359,86 @@ pub fn parse_ip_normalized(raw: &str) -> Option<IpAddr> {
 /// Resolves symlinks via `fs::canonicalize` when possible, otherwise canonicalizes
 /// the longest existing ancestor and lexically normalizes `.` / `..` components.
 #[must_use]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return input.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_file_uri_path(tok: &str) -> Option<String> {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 6 || !bytes[..5].eq_ignore_ascii_case(b"file:") {
+        return None;
+    }
+    let after_scheme = &tok[5..];
+    let raw_path = if let Some(rest) = after_scheme.strip_prefix("//") {
+        if rest.starts_with('/') {
+            rest
+        } else if let Some((authority, _tail)) = rest.split_once('/') {
+            if authority.eq_ignore_ascii_case("localhost") {
+                &rest[authority.len()..]
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else if after_scheme.starts_with('/') {
+        after_scheme
+    } else {
+        return None;
+    };
+    let path_no_frag = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    if path_no_frag.is_empty() {
+        return None;
+    }
+    Some(percent_decode_lossy(path_no_frag))
+}
+
 pub fn normalize_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
     let path = Path::new(trimmed);
-    if let Ok(canon) = fs::canonicalize(path) {
+    if trimmed.contains('\0') {
+        return lexical_clean(path).to_string_lossy().into_owned();
+    }
+    if trimmed.len() <= 4096
+        && let Ok(canon) = fs::canonicalize(path)
+    {
         return canon.to_string_lossy().into_owned();
     }
 
     let lexical = lexical_clean(path);
+    if lexical.as_os_str().len() > 4096 {
+        return lexical.to_string_lossy().into_owned();
+    }
     // Walk up until an existing ancestor can be canonicalized (handles symlinked /var/run, etc.).
     let mut cur: &Path = lexical.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -391,6 +492,7 @@ fn paths_match_or_descend(candidate: &str, rule: &str) -> bool {
 
 pub(crate) fn extract_host_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     // 1. Handle URLs like http://[::ffff:127.0.0.1]:8080/path or https://evil.com/x
     let mut rest = s;
     while let Some(idx) = rest.find("://") {
@@ -403,7 +505,7 @@ pub(crate) fn extract_host_tokens(s: &str) -> Vec<String> {
         let auth = &after[..auth_end];
         let hostport = auth.rsplit('@').next().unwrap_or(auth);
         let host = strip_port(hostport);
-        if !host.is_empty() {
+        if !host.is_empty() && seen.insert(host) {
             out.push(host.to_string());
         }
         rest = &after[auth_end..];
@@ -418,7 +520,7 @@ pub(crate) fn extract_host_tokens(s: &str) -> Vec<String> {
             continue;
         }
         let host = strip_port(tok);
-        if !host.is_empty() && !out.iter().any(|existing| existing == host) {
+        if !host.is_empty() && seen.insert(host) {
             out.push(host.to_string());
         }
     }

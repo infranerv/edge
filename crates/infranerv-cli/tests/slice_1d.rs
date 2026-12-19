@@ -218,7 +218,7 @@ fn correlate_detects_undeclared_kernel_side_effects_and_verifies_digest() {
         "t_mono_ns":"10000000",
         "t_wall":"2026-12-17T01:00:00Z",
         "source":"mcp_wrap",
-        "grade":"declared",
+        "grade":"gateway-observed",
         "actor":{"kind":"process","id":"pid:10"},
         "kind":"mcp.tool_call",
         "payload":{"direction":"client->server","rpc_id":3,"tool":"read_doc","arguments":{"path":"/etc/os-release"}},

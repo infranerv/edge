@@ -331,64 +331,90 @@ fn try_main() -> Result<ExitCode> {
             freeze_on_policy,
             command,
         } => {
-            let resolved_sid = resolve_session_id(session_id)?;
-            let policy_spec = policy.load_spec()?;
-            let landlock_cfg = if landlock || landlock_block_tcp {
-                Some(LandlockConfig {
-                    enforce_fs: landlock,
-                    include_runtime_paths: landlock,
-                    include_exe_path: landlock,
-                    allow_exec_target: None,
-                    allow_read: policy_spec.allow_read.clone(),
-                    allow_write: policy_spec.allow_write.clone(),
-                    block_tcp_connect: landlock_block_tcp,
-                    allow_tcp_ports: policy_spec.allow_tcp_ports.clone(),
-                    block_tcp_bind: false,
-                    allow_bind_ports: policy_spec.allow_bind_ports.clone(),
-                })
-            } else {
-                None
-            };
-            let freeze_policy = if freeze_on_policy {
-                let compiled = policy_spec.compile().context("invalid freeze policy")?;
-                if compiled.canary_paths.is_empty() && compiled.denied_cidrs.is_empty() {
-                    bail!(
-                        "--freeze-on-policy requires at least one --canary, --deny-cidr, IP --deny-host, or --policy rule"
-                    );
-                }
-                Some(compiled)
-            } else {
-                None
-            };
-
-            let mut file_writer = match &output {
-                Some(path) => Some(BufWriter::new(create_user_owned_file(path)?)),
-                None => None,
-            };
-            let mut chainer = SessionChainer::new();
-            let mut last_seq: u64 = 0;
-            let stdout = io::stdout();
-            let cfg = TraceConfig {
-                ebpf_object,
-                command,
-                settle_ms,
-                kill_on_exit,
-                child_stdout_to_stderr: output.is_none() && json,
-                session_id: Some(resolved_sid),
-                keep_root,
-                landlock: landlock_cfg,
-                freeze_policy,
-            };
-
-            let summary = run_trace(&cfg, |redacted| {
-                last_seq = last_seq.max(redacted.as_event().seq);
-                if let Some(writer) = file_writer.as_mut() {
-                    write_chained_line(writer, &mut chainer, redacted.as_event(), true)
+            let launch = (|| -> anyhow::Result<_> {
+                let resolved_sid = resolve_session_id(session_id)?;
+                let policy_spec = policy.load_spec()?;
+                let landlock_cfg = if landlock || landlock_block_tcp {
+                    Some(LandlockConfig {
+                        enforce_fs: landlock,
+                        include_runtime_paths: landlock,
+                        include_exe_path: landlock,
+                        allow_exec_target: None,
+                        allow_read: policy_spec.allow_read.clone(),
+                        allow_write: policy_spec.allow_write.clone(),
+                        block_tcp_connect: landlock_block_tcp,
+                        allow_tcp_ports: policy_spec.allow_tcp_ports.clone(),
+                        block_tcp_bind: false,
+                        allow_bind_ports: policy_spec.allow_bind_ports.clone(),
+                    })
                 } else {
-                    write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), json)
+                    None
+                };
+                let freeze_policy = if freeze_on_policy {
+                    let compiled = policy_spec.compile().context("invalid freeze policy")?;
+                    if compiled.canary_paths.is_empty() && compiled.denied_cidrs.is_empty() {
+                        bail!(
+                            "--freeze-on-policy requires at least one --canary, --deny-cidr, IP --deny-host, or --policy rule"
+                        );
+                    }
+                    Some(compiled)
+                } else {
+                    None
+                };
+
+                let mut file_writer = match &output {
+                    Some(path) => Some(BufWriter::new(create_user_owned_file(path)?)),
+                    None => None,
+                };
+                let mut chainer = SessionChainer::new();
+                let mut last_seq: u64 = 0;
+                let mut dropped_total: u64 = 0;
+                let stdout = io::stdout();
+                let cfg = TraceConfig {
+                    ebpf_object,
+                    command,
+                    settle_ms,
+                    kill_on_exit,
+                    child_stdout_to_stderr: output.is_none() && json,
+                    session_id: Some(resolved_sid),
+                    keep_root,
+                    landlock: landlock_cfg,
+                    freeze_policy,
+                };
+
+                let summary = run_trace(&cfg, |redacted| {
+                    let ev = redacted.as_event();
+                    last_seq = last_seq.max(ev.seq);
+                    if ev.kind == "telemetry.events_dropped" {
+                        dropped_total = dropped_total.saturating_add(
+                            ev.payload
+                                .get("dropped_delta")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
+                    }
+                    if let Some(writer) = file_writer.as_mut() {
+                        write_chained_line(writer, &mut chainer, redacted.as_event(), true)
+                    } else {
+                        write_chained_line(
+                            &mut stdout.lock(),
+                            &mut chainer,
+                            redacted.as_event(),
+                            json,
+                        )
+                    }
+                })
+                .map_err(|err| anyhow::anyhow!("trace session failed: {err}"))?;
+                Ok((summary, file_writer, chainer, last_seq, dropped_total))
+            })();
+            let (summary, mut file_writer, mut chainer, last_seq, dropped_total) = match launch {
+                Ok(ok) => ok,
+                Err(err) => {
+                    eprintln!("trace error: {err}");
+                    return Ok(ExitCode::from(125));
                 }
-            })
-            .context("trace session failed")?;
+            };
+            let stdout = io::stdout();
 
             if let Some(fr) = &summary.freeze_event {
                 let now_secs = SystemTime::now()
@@ -420,7 +446,14 @@ fn try_main() -> Result<ExitCode> {
                         exe: None,
                         cgroup: Some(format!("cgroup_id:{}", summary.cgroup_id)),
                     }),
-                    kind: "containment.cgroup_frozen".to_string(),
+                    kind: if fr.frozen_confirmed {
+                        "containment.cgroup_frozen"
+                    } else if fr.freeze_error.is_some() {
+                        "containment.cgroup_freeze_failed"
+                    } else {
+                        "containment.cgroup_freeze_unconfirmed"
+                    }
+                    .to_string(),
                     payload: json!({
                         "rule": fr.rule,
                         "target": fr.target,
@@ -432,10 +465,13 @@ fn try_main() -> Result<ExitCode> {
                     redactions: Vec::new(),
                     ext: BTreeMap::new(),
                 };
-                if let Some(writer) = file_writer.as_mut() {
-                    let _ = write_chained_line(writer, &mut chainer, &freeze_env, true);
+                let wrote = if let Some(writer) = file_writer.as_mut() {
+                    write_chained_line(writer, &mut chainer, &freeze_env, true)
                 } else {
-                    let _ = write_chained_line(&mut stdout.lock(), &mut chainer, &freeze_env, json);
+                    write_chained_line(&mut stdout.lock(), &mut chainer, &freeze_env, json)
+                };
+                if !wrote {
+                    eprintln!("warning: failed to write containment event");
                 }
             }
 
@@ -450,17 +486,22 @@ fn try_main() -> Result<ExitCode> {
                 .collect::<Vec<_>>()
                 .join(", ");
             eprintln!(
-                "trace complete: session={} cgroup_id={} root_pid={} exit={} events={} ({counts})",
+                "trace complete: session={} cgroup_id={} root_pid={} exit={} events={} dropped={} ({counts})",
                 summary.session_id,
                 summary.cgroup_id,
                 summary.root_pid,
                 summary.exit_code,
-                summary.events_captured
+                summary.events_captured,
+                dropped_total
             );
             if let Some(fr) = &summary.freeze_event {
                 eprintln!(
-                    "containment: cgroup_frozen=true confirmed={} rule={} target={} trigger_event_id={}",
-                    fr.frozen_confirmed, fr.rule, fr.target, fr.triggered_by_event_id
+                    "containment: cgroup_frozen={} confirmed={} rule={} target={} trigger_event_id={}",
+                    fr.frozen_confirmed,
+                    fr.frozen_confirmed,
+                    fr.rule,
+                    fr.target,
+                    fr.triggered_by_event_id
                 );
                 if let Some(err) = &fr.freeze_error {
                     eprintln!("containment error: {err}");
@@ -486,8 +527,20 @@ fn try_main() -> Result<ExitCode> {
             strict,
             server_cmd,
         } => {
-            let sid = resolve_session_id(session_id)?;
-            let spec = policy.load_spec()?;
+            let sid = match resolve_session_id(session_id) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("error: {err:#}");
+                    return Ok(ExitCode::from(125));
+                }
+            };
+            let spec = match policy.load_spec() {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("error: {err:#}");
+                    return Ok(ExitCode::from(125));
+                }
+            };
             run_mcp_wrap(sid, output, spec, strict, server_cmd)
         }
         Commands::Hook {
@@ -654,26 +707,157 @@ fn monotonic_now_ns() -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_PROXY_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HOOK_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLarge(usize),
+}
+
+fn read_line_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(if overflow {
+                BoundedLine::TooLarge(total)
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let nl = available.iter().position(|&b| b == b'\n');
+        let consume = nl.map_or(available.len(), |idx| idx + 1);
+        if !overflow {
+            if buf.len().saturating_add(consume) <= max_bytes {
+                buf.extend_from_slice(&available[..consume]);
+            } else {
+                overflow = true;
+                buf.clear();
+            }
+        }
+        total = total.saturating_add(consume);
+        reader.consume(consume);
+        if nl.is_some() {
+            return Ok(if overflow {
+                BoundedLine::TooLarge(total)
+            } else {
+                BoundedLine::Line
+            });
+        }
+    }
+}
+
+fn read_bytes_bounded(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> io::Result<Result<Vec<u8>, usize>> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            break;
+        }
+        let len = available.len();
+        if !overflow {
+            if buf.len().saturating_add(len) <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                overflow = true;
+                buf.clear();
+            }
+        }
+        total = total.saturating_add(len);
+        reader.consume(len);
+    }
+    if overflow {
+        Ok(Err(total))
+    } else {
+        Ok(Ok(buf))
+    }
+}
+
+fn json_rpc_protocol_error(code: i64, message: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+    .to_string()
+}
+
 fn json_rpc_error_for_line(raw: &str, findings: &[PolicyFinding]) -> Option<String> {
     let v: Value = serde_json::from_str(raw).ok()?;
-    let id = v.get("id")?;
-    if id.is_null() {
-        return None;
-    }
-    let rules = findings
-        .iter()
-        .map(|f| format!("{}:{}", f.rule, f.target))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let resp = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": -32001,
-            "message": format!("blocked by infranerv policy ({rules})")
+    let mut rules: Vec<&str> = Vec::new();
+    for f in findings {
+        if !rules.contains(&f.rule.as_str()) {
+            rules.push(f.rule.as_str());
         }
-    });
-    serde_json::to_string(&resp).ok()
+    }
+    let message = format!("blocked by infranerv policy ({})", rules.join(", "));
+    match v {
+        Value::Array(items) => {
+            let errs: Vec<Value> = items
+                .iter()
+                .filter_map(|item| item.get("id"))
+                .filter(|id| !id.is_null())
+                .map(|id| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32001,
+                            "message": message
+                        }
+                    })
+                })
+                .collect();
+            if errs.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&Value::Array(errs)).ok()
+            }
+        }
+        Value::Object(_) => {
+            let id = v.get("id")?;
+            if id.is_null() {
+                return None;
+            }
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32001,
+                    "message": message
+                }
+            });
+            serde_json::to_string(&resp).ok()
+        }
+        _ => None,
+    }
 }
 
 fn run_mcp_wrap(
@@ -683,25 +867,55 @@ fn run_mcp_wrap(
     strict: bool,
     server_cmd: Vec<String>,
 ) -> Result<ExitCode> {
-    let compiled_emitter = SessionEmitter::from_spec(session_id, &policy_spec)
-        .context("invalid policy configuration")?;
+    let compiled_emitter = match SessionEmitter::from_spec(session_id, &policy_spec) {
+        Ok(em) => em,
+        Err(err) => {
+            eprintln!("error: invalid policy configuration: {err:#}");
+            return Ok(ExitCode::from(125));
+        }
+    };
 
-    let mut child: Child = Command::new(&server_cmd[0])
+    if server_cmd.is_empty() {
+        eprintln!("error: missing MCP server command");
+        return Ok(ExitCode::from(125));
+    }
+
+    let writer: Box<dyn Write + Send> = match output {
+        Some(path) => match create_user_owned_file(&path) {
+            Ok(file) => Box::new(BufWriter::new(file)),
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                return Ok(ExitCode::from(125));
+            }
+        },
+        None => Box::new(BufWriter::new(io::stderr())),
+    };
+
+    let mut child: Child = match Command::new(&server_cmd[0])
         .args(&server_cmd[1..])
         .env("INFRANERV_SESSION_ID", session_id.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_context(|| format!("failed to spawn MCP server '{}'", server_cmd[0]))?;
-
-    let mut child_stdin = child.stdin.take().context("child stdin unavailable")?;
-    let child_stdout = child.stdout.take().context("child stdout unavailable")?;
-
-    let writer: Box<dyn Write + Send> = match output {
-        Some(path) => Box::new(BufWriter::new(create_user_owned_file(&path)?)),
-        None => Box::new(BufWriter::new(io::stderr())),
+    {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "error: failed to spawn MCP server '{}': {err:#}",
+                server_cmd[0]
+            );
+            return Ok(ExitCode::from(125));
+        }
     };
+
+    let (Some(mut child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
+    else {
+        let _ = child.kill();
+        eprintln!("error: child stdio unavailable");
+        return Ok(ExitCode::from(125));
+    };
+
     let event_sink = Arc::new(Mutex::new(ChainedSink {
         writer,
         chainer: SessionChainer::new(),
@@ -718,29 +932,107 @@ fn run_mcp_wrap(
 
     let reader_thread = thread::spawn(move || -> Result<()> {
         let mut reader = BufReader::new(child_stdout);
-        let mut line = String::new();
-        while reader.read_line(&mut line)? > 0 {
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let mut raw_buf = Vec::new();
+        loop {
+            let line_state = read_line_bounded(&mut reader, &mut raw_buf, MAX_PROXY_FRAME_BYTES)?;
             let mut blocked = false;
+            let mut forward_bytes = true;
             let mut synthetic_err: Option<String> = None;
 
-            if !trimmed.is_empty() {
-                // Consistent lock order: emitter -> event_sink guarantees seq & hash-chain order match disk.
-                let mut em = emitter_out.lock().unwrap();
-                let mono = monotonic_now_ns();
-                let (ev_opt, findings) =
-                    em.record_mcp_frame_at("server->client", trimmed, mono, strict)?;
-                if !findings.is_empty() {
-                    *violations_out.lock().unwrap() += findings.len();
-                    if strict {
+            match line_state {
+                BoundedLine::Eof => break,
+                BoundedLine::TooLarge(total) => {
+                    forward_bytes = false;
+                    let outcome = {
+                        let mut em = emitter_out.lock().unwrap();
+                        let mono = monotonic_now_ns();
+                        let outcome =
+                            em.record_oversized_frame_at("server->client", total, mono, strict)?;
+                        let mut sink = sink_out.lock().unwrap();
+                        let ChainedSink { writer, chainer } = &mut *sink;
+                        for ev in &outcome.events {
+                            if !write_chained_line(writer.as_mut(), chainer, ev.as_event(), true) {
+                                eprintln!("error: failed writing hash-chained event");
+                                if strict {
+                                    return Err(anyhow::anyhow!("audit log write failed"));
+                                }
+                            }
+                        }
+                        outcome
+                    };
+                    if outcome.blocked {
+                        *violations_out.lock().unwrap() += 1;
                         blocked = true;
-                        synthetic_err = json_rpc_error_for_line(trimmed, &findings);
+                        synthetic_err = outcome
+                            .protocol_error
+                            .map(|e| json_rpc_protocol_error(e.code, e.message));
+                    } else {
+                        eprintln!(
+                            "warning: dropped oversized server->client frame ({total} bytes > {MAX_PROXY_FRAME_BYTES})"
+                        );
                     }
                 }
-                if let Some(redacted) = ev_opt {
-                    let mut sink = sink_out.lock().unwrap();
-                    let ChainedSink { writer, chainer } = &mut *sink;
-                    let _ = write_chained_line(writer.as_mut(), chainer, redacted.as_event(), true);
+                BoundedLine::Line => {
+                    let is_ws = raw_buf.iter().all(|b| b.is_ascii_whitespace());
+                    if !is_ws {
+                        // Consistent lock order: emitter -> event_sink guarantees seq & hash-chain order match disk.
+                        let outcome = {
+                            let mut em = emitter_out.lock().unwrap();
+                            let mono = monotonic_now_ns();
+                            let outcome = match std::str::from_utf8(&raw_buf) {
+                                Ok(s) => {
+                                    let trimmed = s.trim_end_matches(&['\r', '\n'][..]);
+                                    em.record_mcp_frame_events_at(
+                                        "server->client",
+                                        trimmed,
+                                        mono,
+                                        strict,
+                                    )?
+                                }
+                                Err(_) => em.record_invalid_bytes_frame_at(
+                                    "server->client",
+                                    &raw_buf,
+                                    "invalid_utf8",
+                                    mono,
+                                    strict,
+                                )?,
+                            };
+                            let mut sink = sink_out.lock().unwrap();
+                            let ChainedSink { writer, chainer } = &mut *sink;
+                            for ev in &outcome.events {
+                                if !write_chained_line(
+                                    writer.as_mut(),
+                                    chainer,
+                                    ev.as_event(),
+                                    true,
+                                ) {
+                                    eprintln!("error: failed writing hash-chained event");
+                                    if strict {
+                                        return Err(anyhow::anyhow!("audit log write failed"));
+                                    }
+                                }
+                            }
+                            outcome
+                        };
+                        if !outcome.findings.is_empty() {
+                            *violations_out.lock().unwrap() += outcome.findings.len();
+                        } else if outcome.blocked {
+                            *violations_out.lock().unwrap() += 1;
+                        }
+                        if outcome.blocked {
+                            blocked = true;
+                            synthetic_err = if let Some(err) = outcome.protocol_error {
+                                Some(json_rpc_protocol_error(err.code, err.message))
+                            } else if let Ok(s) = std::str::from_utf8(&raw_buf) {
+                                json_rpc_error_for_line(
+                                    s.trim_end_matches(&['\r', '\n'][..]),
+                                    &outcome.findings,
+                                )
+                            } else {
+                                None
+                            };
+                        }
+                    }
                 }
             }
 
@@ -750,42 +1042,117 @@ fn run_mcp_wrap(
                     writeln!(out, "{err_json}")?;
                     out.flush()?;
                 }
-            } else {
+            } else if forward_bytes {
                 let mut out = stdout_reader.lock().unwrap();
-                out.write_all(line.as_bytes())?;
+                out.write_all(&raw_buf)?;
                 out.flush()?;
             }
-            line.clear();
         }
         Ok(())
     });
 
-    let stdin = io::stdin();
-    for res in stdin.lock().lines() {
-        let l = res?;
-        if l.trim().is_empty() {
-            continue;
-        }
+    let mut stdin_reader = BufReader::new(io::stdin().lock());
+    let mut raw_buf = Vec::new();
+    let mut audit_failed = false;
+    loop {
+        let line_state = read_line_bounded(&mut stdin_reader, &mut raw_buf, MAX_PROXY_FRAME_BYTES)?;
         let mut blocked = false;
         let mut synthetic_err: Option<String> = None;
-        {
-            // Consistent lock order: emitter -> event_sink.
-            let mut em = emitter.lock().unwrap();
-            let mono = monotonic_now_ns();
-            let (ev_opt, findings) = em.record_mcp_frame_at("client->server", &l, mono, strict)?;
-            if !findings.is_empty() {
-                *violations.lock().unwrap() += findings.len();
-                if strict {
+
+        match line_state {
+            BoundedLine::Eof => break,
+            BoundedLine::TooLarge(total) => {
+                let outcome = {
+                    let mut em = emitter.lock().unwrap();
+                    let mono = monotonic_now_ns();
+                    let outcome =
+                        em.record_oversized_frame_at("client->server", total, mono, strict)?;
+                    let mut sink = event_sink.lock().unwrap();
+                    let ChainedSink { writer, chainer } = &mut *sink;
+                    for ev in &outcome.events {
+                        if !write_chained_line(writer.as_mut(), chainer, ev.as_event(), true) {
+                            eprintln!("error: failed writing hash-chained event");
+                            if strict {
+                                audit_failed = true;
+                            }
+                        }
+                    }
+                    outcome
+                };
+                if audit_failed {
+                    break;
+                }
+                if outcome.blocked {
+                    *violations.lock().unwrap() += 1;
+                    if let Some(err) = outcome.protocol_error {
+                        let mut out = stdout_shared.lock().unwrap();
+                        writeln!(out, "{}", json_rpc_protocol_error(err.code, err.message))?;
+                        out.flush()?;
+                    }
+                } else {
+                    eprintln!(
+                        "warning: dropped oversized client->server frame ({total} bytes > {MAX_PROXY_FRAME_BYTES})"
+                    );
+                }
+                continue;
+            }
+            BoundedLine::Line => {
+                if raw_buf.iter().all(|b| b.is_ascii_whitespace()) {
+                    continue;
+                }
+                // Consistent lock order: emitter -> event_sink.
+                let outcome = {
+                    let mut em = emitter.lock().unwrap();
+                    let mono = monotonic_now_ns();
+                    let outcome = match std::str::from_utf8(&raw_buf) {
+                        Ok(s) => {
+                            let trimmed = s.trim_end_matches(&['\r', '\n'][..]);
+                            em.record_mcp_frame_events_at("client->server", trimmed, mono, strict)?
+                        }
+                        Err(_) => em.record_invalid_bytes_frame_at(
+                            "client->server",
+                            &raw_buf,
+                            "invalid_utf8",
+                            mono,
+                            strict,
+                        )?,
+                    };
+                    let mut sink = event_sink.lock().unwrap();
+                    let ChainedSink { writer, chainer } = &mut *sink;
+                    for ev in &outcome.events {
+                        if !write_chained_line(writer.as_mut(), chainer, ev.as_event(), true) {
+                            eprintln!("error: failed writing hash-chained event");
+                            if strict {
+                                audit_failed = true;
+                            }
+                        }
+                    }
+                    outcome
+                };
+                if audit_failed {
+                    break;
+                }
+                if !outcome.findings.is_empty() {
+                    *violations.lock().unwrap() += outcome.findings.len();
+                } else if outcome.blocked {
+                    *violations.lock().unwrap() += 1;
+                }
+                if outcome.blocked {
                     blocked = true;
-                    synthetic_err = json_rpc_error_for_line(&l, &findings);
+                    synthetic_err = if let Some(err) = outcome.protocol_error {
+                        Some(json_rpc_protocol_error(err.code, err.message))
+                    } else if let Ok(s) = std::str::from_utf8(&raw_buf) {
+                        json_rpc_error_for_line(
+                            s.trim_end_matches(&['\r', '\n'][..]),
+                            &outcome.findings,
+                        )
+                    } else {
+                        None
+                    };
                 }
             }
-            if let Some(redacted) = ev_opt {
-                let mut sink = event_sink.lock().unwrap();
-                let ChainedSink { writer, chainer } = &mut *sink;
-                let _ = write_chained_line(writer.as_mut(), chainer, redacted.as_event(), true);
-            }
         }
+
         if blocked {
             if let Some(err_json) = synthetic_err {
                 let mut out = stdout_shared.lock().unwrap();
@@ -794,7 +1161,10 @@ fn run_mcp_wrap(
             }
             continue;
         }
-        writeln!(child_stdin, "{l}")?;
+        child_stdin.write_all(&raw_buf)?;
+        if !raw_buf.ends_with(b"\n") {
+            child_stdin.write_all(b"\n")?;
+        }
         child_stdin.flush()?;
     }
     drop(child_stdin);
@@ -806,6 +1176,10 @@ fn run_mcp_wrap(
 
     if let Ok(mut sink) = event_sink.lock() {
         let _ = sink.writer.flush();
+    }
+
+    if audit_failed {
+        return Ok(ExitCode::from(125));
     }
 
     let v_count = *violations.lock().unwrap();
@@ -827,24 +1201,51 @@ fn run_hook(
     policy_spec: PolicySpec,
     strict: bool,
 ) -> Result<ExitCode> {
-    let raw_input = io::read_to_string(io::stdin()).context("failed reading hook payload")?;
-    let mut emitter =
-        SessionEmitter::from_spec(session_id, &policy_spec).context("invalid policy")?;
-    let (redacted, findings) =
-        emitter.record_hook_at(&source, &raw_input, monotonic_now_ns(), strict)?;
+    let mut emitter = match SessionEmitter::from_spec(session_id, &policy_spec) {
+        Ok(em) => em,
+        Err(err) => {
+            eprintln!("error: invalid policy: {err:#}");
+            return Ok(ExitCode::from(125));
+        }
+    };
+    let mut stdin_reader = BufReader::new(io::stdin().lock());
+    let (redacted, blocked) = match read_bytes_bounded(&mut stdin_reader, MAX_HOOK_INPUT_BYTES)
+        .context("failed reading hook payload")?
+    {
+        Ok(bytes) => {
+            let raw_input = String::from_utf8_lossy(&bytes);
+            let (ev, findings) =
+                emitter.record_hook_at(&source, &raw_input, monotonic_now_ns(), strict)?;
+            (ev, strict && !findings.is_empty())
+        }
+        Err(total_bytes) => {
+            let ev = emitter.record_oversized_hook_at(
+                &source,
+                total_bytes,
+                monotonic_now_ns(),
+                strict,
+            )?;
+            (ev, strict)
+        }
+    };
     let mut chainer = SessionChainer::new();
-    match output {
+    let wrote_ok = match output {
         Some(path) => {
             let mut f = create_user_owned_file(&path)?;
-            write_chained_line(&mut f, &mut chainer, redacted.as_event(), true);
+            let ok = write_chained_line(&mut f, &mut chainer, redacted.as_event(), true);
             f.flush()?;
+            ok
         }
         None => {
             let stdout = io::stdout();
-            write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), true);
+            write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), true)
         }
+    };
+    if !wrote_ok {
+        eprintln!("error: failed writing hash-chained event");
+        return Ok(ExitCode::from(125));
     }
-    if strict && !findings.is_empty() {
+    if blocked {
         return Ok(ExitCode::from(2));
     }
     Ok(ExitCode::SUCCESS)
@@ -963,7 +1364,7 @@ fn write_chained_line(
     let res = if json {
         match serde_json::to_string(&stamped) {
             Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()),
-            Err(_) => return true,
+            Err(_) => return false,
         }
     } else {
         let pid = stamped.proc.as_ref().map(|p| p.pid).unwrap_or(0);

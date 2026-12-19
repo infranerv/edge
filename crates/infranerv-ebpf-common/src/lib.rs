@@ -15,6 +15,14 @@ pub const FILTER_MODE_ALL: u32 = 1;
 pub const CONFIG_IDX_MODE: u32 = 0;
 pub const CONFIG_IDX_SELF_PID: u32 = 1;
 
+pub const DROP_IDX_EXEC: u32 = 0;
+pub const DROP_IDX_FILE_OPEN: u32 = 1;
+pub const DROP_IDX_NET_CONNECT: u32 = 2;
+pub const DROP_MAP_ENTRIES: u32 = 3;
+
+/// 4 MiB BPF ring buffer (~14.5k slots for 280-byte RawEbpfEvent + 8-byte ringbuf header).
+pub const RING_BUF_BYTES: u32 = 4 * 1024 * 1024;
+
 pub const AF_UNIX: u16 = 1;
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
