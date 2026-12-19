@@ -1,4 +1,5 @@
 pub mod landlock;
+pub mod seccomp;
 pub mod trace;
 
 use std::collections::BTreeMap;
