@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
+use aya_ebpf::EbpfContext;
 use core::ptr;
 use core::slice;
-use aya_ebpf::EbpfContext;
 
 use aya_ebpf::helpers::{
     bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
@@ -11,21 +11,34 @@ use aya_ebpf::helpers::{
     bpf_probe_read_user, bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{map, tracepoint};
-use aya_ebpf::maps::{Array, HashMap, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::TracePointContext;
 use infranerv_ebpf_common::{
-    AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, EVENT_KIND_EXEC,
-    EVENT_KIND_FILE_OPEN, EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, MAX_PATH_LEN, RawEbpfEvent,
+    RawEbpfEvent, AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, DROP_IDX_EXEC,
+    DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT, DROP_MAP_ENTRIES, EVENT_KIND_EXEC,
+    EVENT_KIND_FILE_OPEN, EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, MAX_PATH_LEN, RING_BUF_BYTES,
 };
 
 #[map]
-static EVENTS: RingBuf = RingBuf::with_byte_size(256 * 1024, 0);
+static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
 
 #[map]
 static TARGET_CGROUPS: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 
 #[map]
 static CONFIG: Array<u32> = Array::with_max_entries(2, 0);
+
+#[map]
+static DROPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(DROP_MAP_ENTRIES, 0);
+
+#[inline(always)]
+fn record_drop(idx: u32) {
+    if let Some(slot) = DROPPED.get_ptr_mut(idx) {
+        unsafe {
+            *slot = (*slot).wrapping_add(1);
+        }
+    }
+}
 
 #[inline(always)]
 fn should_trace(pid: u32, cgroup_id: u64) -> bool {
@@ -77,6 +90,7 @@ fn try_sched_process_exec(ctx: TracePointContext) -> Result<(), i64> {
     let offset = (data_loc & 0xFFFF) as usize;
 
     let Some(mut entry) = EVENTS.reserve::<RawEbpfEvent>(0) else {
+        record_drop(DROP_IDX_EXEC);
         return Ok(());
     };
     let ptr = entry.as_mut_ptr();
@@ -148,6 +162,7 @@ fn try_sys_enter_open(ctx: TracePointContext) -> Result<(), i64> {
     };
 
     let Some(mut entry) = EVENTS.reserve::<RawEbpfEvent>(0) else {
+        record_drop(DROP_IDX_FILE_OPEN);
         return Ok(());
     };
     let ptr = entry.as_mut_ptr();
@@ -197,6 +212,7 @@ fn try_connect(ctx: TracePointContext) -> Result<(), i64> {
     let addrlen = unsafe { ctx.read_at::<u64>(32)? } as usize;
 
     let Some(mut entry) = EVENTS.reserve::<RawEbpfEvent>(0) else {
+        record_drop(DROP_IDX_NET_CONNECT);
         return Ok(());
     };
     let ptr = entry.as_mut_ptr();
@@ -221,7 +237,11 @@ fn try_connect(ctx: TracePointContext) -> Result<(), i64> {
                     } else if family == AF_INET6 && addrlen >= 24 {
                         if let Ok(raw) = bpf_probe_read_user(addr_ptr as *const [u8; 24]) {
                             (*ptr).dst_port = u16::from_be_bytes([raw[2], raw[3]]);
-                            ptr::copy_nonoverlapping(raw[8..24].as_ptr(), (*ptr).dst_ip.as_mut_ptr(), 16);
+                            ptr::copy_nonoverlapping(
+                                raw[8..24].as_ptr(),
+                                (*ptr).dst_ip.as_mut_ptr(),
+                                16,
+                            );
                         } else {
                             (*ptr).read_err = 1;
                         }

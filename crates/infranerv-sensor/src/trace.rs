@@ -400,7 +400,7 @@ where
         cgroup_id,
         root_pid,
         exit_code,
-        events_captured,
+        events_captured: events_captured.max(by_kind.values().copied().sum()),
         by_kind,
         freeze_event,
         cleanup_warning,

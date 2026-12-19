@@ -94,9 +94,13 @@ pub fn correlate_ndjson(
         .collect();
     let declared_events: Vec<&EventEnvelope> = declared_all
         .iter()
-        .filter(|e| {
-            e.grade == EvidenceGrade::Declared
-                && matches!(e.source, EventSource::McpWrap | EventSource::Hook)
+        .filter(|e| match e.source {
+            EventSource::McpWrap => matches!(
+                e.grade,
+                EvidenceGrade::GatewayObserved | EvidenceGrade::Declared
+            ),
+            EventSource::Hook => e.grade == EvidenceGrade::Declared,
+            _ => false,
         })
         .collect();
 

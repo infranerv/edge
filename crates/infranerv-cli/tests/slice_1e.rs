@@ -125,7 +125,7 @@ fn policy_file_blocks_v4_mapped_v6_and_skips_false_positive_and_chains_findings(
     let decl = json!({
         "schema":"infranerv.event/1","event_id":Ulid::generate().to_string(),"session_id":sid,
         "host_id":"test-host","seq":1,"t_mono_ns":"1000000","t_wall":"2026-12-17T01:00:00Z",
-        "source":"mcp_wrap","grade":"declared","actor":{"kind":"process","id":"pid:1"},
+        "source":"mcp_wrap","grade":"gateway-observed","actor":{"kind":"process","id":"pid:1"},
         "kind":"mcp.tool_call",
         "payload":{"direction":"client->server","rpc_id":1,"tool":"fetch","arguments":{"url":"http://10.0.0.1/ok"}},
         "redactions":[]
