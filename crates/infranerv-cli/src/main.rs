@@ -362,10 +362,15 @@ fn try_main() -> Result<ExitCode> {
                     None
                 };
 
-                let mut file_writer = match &output {
-                    Some(path) => Some(BufWriter::new(create_user_owned_file(path)?)),
-                    None => None,
-                };
+                if let Some(parent) = output
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
+                {
+                    bail!("output directory does not exist: '{}'", parent.display());
+                }
+                let mut file_writer: Option<BufWriter<File>> = None;
+                let mut open_err: Option<anyhow::Error> = None;
                 let mut chainer = SessionChainer::new();
                 let mut last_seq: u64 = 0;
                 let mut dropped_total: u64 = 0;
@@ -382,7 +387,7 @@ fn try_main() -> Result<ExitCode> {
                     freeze_policy,
                 };
 
-                let summary = run_trace(&cfg, |redacted| {
+                let run_res = run_trace(&cfg, |redacted| {
                     let ev = redacted.as_event();
                     last_seq = last_seq.max(ev.seq);
                     if ev.kind == "telemetry.events_dropped" {
@@ -393,8 +398,21 @@ fn try_main() -> Result<ExitCode> {
                                 .unwrap_or(0),
                         );
                     }
-                    if let Some(writer) = file_writer.as_mut() {
-                        write_chained_line(writer, &mut chainer, redacted.as_event(), true)
+                    if let Some(path) = &output {
+                        if file_writer.is_none() {
+                            match create_user_owned_file(path) {
+                                Ok(file) => file_writer = Some(BufWriter::new(file)),
+                                Err(err) => {
+                                    open_err = Some(err);
+                                    return false;
+                                }
+                            }
+                        }
+                        if let Some(writer) = file_writer.as_mut() {
+                            write_chained_line(writer, &mut chainer, redacted.as_event(), true)
+                        } else {
+                            false
+                        }
                     } else {
                         write_chained_line(
                             &mut stdout.lock(),
@@ -403,8 +421,12 @@ fn try_main() -> Result<ExitCode> {
                             json,
                         )
                     }
-                })
-                .map_err(|err| anyhow::anyhow!("trace session failed: {err}"))?;
+                });
+                if let Some(err) = open_err {
+                    return Err(err);
+                }
+                let summary =
+                    run_res.map_err(|err| anyhow::anyhow!("trace session failed: {err}"))?;
                 Ok((summary, file_writer, chainer, last_seq, dropped_total))
             })();
             let (summary, mut file_writer, mut chainer, last_seq, dropped_total) = match launch {
@@ -415,6 +437,12 @@ fn try_main() -> Result<ExitCode> {
                 }
             };
             let stdout = io::stdout();
+
+            if file_writer.is_none()
+                && let Some(path) = &output
+            {
+                file_writer = Some(BufWriter::new(create_user_owned_file(path)?));
+            }
 
             if let Some(fr) = &summary.freeze_event {
                 let now_secs = SystemTime::now()
@@ -622,6 +650,33 @@ fn try_main() -> Result<ExitCode> {
 }
 
 fn create_user_owned_file(path: &PathBuf) -> Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to create output file '{}'", path.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("failed to stat output file '{}'", path.display()))?;
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "refusing to write output to non-regular file '{}'",
+                path.display()
+            );
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to restrict permissions on '{}'", path.display()))?;
+        f.set_len(0)
+            .with_context(|| format!("failed to truncate output file '{}'", path.display()))?;
+        f
+    };
+    #[cfg(not(unix))]
     let file = File::create(path)
         .with_context(|| format!("failed to create output file '{}'", path.display()))?;
     #[cfg(target_os = "linux")]
@@ -880,16 +935,17 @@ fn run_mcp_wrap(
         return Ok(ExitCode::from(125));
     }
 
-    let writer: Box<dyn Write + Send> = match output {
-        Some(path) => match create_user_owned_file(&path) {
-            Ok(file) => Box::new(BufWriter::new(file)),
-            Err(err) => {
-                eprintln!("error: {err:#}");
-                return Ok(ExitCode::from(125));
-            }
-        },
-        None => Box::new(BufWriter::new(io::stderr())),
-    };
+    let invalid_parent = output
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|p| !p.as_os_str().is_empty() && !p.is_dir());
+    if let Some(parent) = invalid_parent {
+        eprintln!(
+            "error: output directory does not exist: '{}'",
+            parent.display()
+        );
+        return Ok(ExitCode::from(125));
+    }
 
     let mut child: Child = match Command::new(&server_cmd[0])
         .args(&server_cmd[1..])
@@ -912,8 +968,22 @@ fn run_mcp_wrap(
     let (Some(mut child_stdin), Some(child_stdout)) = (child.stdin.take(), child.stdout.take())
     else {
         let _ = child.kill();
+        let _ = child.wait();
         eprintln!("error: child stdio unavailable");
         return Ok(ExitCode::from(125));
+    };
+
+    let writer: Box<dyn Write + Send> = match output {
+        Some(path) => match create_user_owned_file(&path) {
+            Ok(file) => Box::new(BufWriter::new(file)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("error: {err:#}");
+                return Ok(ExitCode::from(125));
+            }
+        },
+        None => Box::new(BufWriter::new(io::stderr())),
     };
 
     let event_sink = Arc::new(Mutex::new(ChainedSink {

@@ -332,6 +332,7 @@ dependencies = [
  "infranerv-doctor",
  "infranerv-protocol",
  "infranerv-sensor",
+ "libc",
  "serde",
  "serde_json",
  "ulid",
