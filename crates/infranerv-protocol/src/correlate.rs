@@ -9,7 +9,7 @@ use ulid::Ulid;
 use crate::mcp::{collect_strings, format_rfc3339_utc};
 use crate::policy::{PolicySpec, extract_host_tokens, normalize_path, parse_ip_normalized};
 use crate::redact::{BaselineRedactor, RedactedEvent};
-use crate::{ActorRef, EventEnvelope, EventSource, EvidenceGrade, ProtocolError, SCHEMA_EVENT_V1};
+use crate::{EventEnvelope, EventSource, EvidenceGrade, ProtocolError, SCHEMA_EVENT_V1};
 
 const MAX_ALIGNED_SKEW_NS: u128 = 3_600_000_000_000; // 1 hour
 
@@ -125,6 +125,7 @@ pub fn correlate_ndjson(
     let mut declared_strings = Vec::new();
     let mut declared_paths = BTreeSet::new();
     let mut declared_ips = BTreeSet::new();
+    let mut server_pids: BTreeSet<u32> = BTreeSet::new();
     let mut calls: Vec<DeclaredCall> = Vec::new();
     let mut response_ends: BTreeMap<String, u128> = BTreeMap::new();
 
@@ -147,6 +148,14 @@ pub fn correlate_ndjson(
             continue;
         }
 
+        if ev.kind == "mcp.server_start" {
+            if let Some(pid) = ev.payload.get("pid").and_then(Value::as_u64)
+                && let Ok(pid_u32) = u32::try_from(pid)
+            {
+                server_pids.insert(pid_u32);
+            }
+            continue;
+        }
         let is_call_claim = matches!(
             ev.kind.as_str(),
             "mcp.tool_call" | "mcp.policy_violation" | "hook.tool_event" | "hook.policy_violation"
@@ -269,10 +278,7 @@ pub fn correlate_ndjson(
             t_wall: wall_now.clone(),
             source: EventSource::Policy,
             grade: EvidenceGrade::Inferred,
-            actor: ActorRef {
-                kind: "process".to_string(),
-                id: format!("pid:{}", std::process::id()),
-            },
+            actor: k_ev.actor.clone(),
             proc: k_ev.proc.clone(),
             kind: kind.to_string(),
             payload: json!({
@@ -324,7 +330,12 @@ pub fn correlate_ndjson(
                         (true, Some(fc), Some(km)) => km >= fc,
                         _ => false,
                     };
+                    let is_server_pid_exec = k_ev
+                        .proc
+                        .as_ref()
+                        .is_some_and(|p| server_pids.contains(&p.pid));
                     if after_first_call
+                        && !is_server_pid_exec
                         && !policy.is_allowed_exec(&norm_exec)
                         && !is_exec_declared(&declared_strings, &norm_exec)
                     {
@@ -374,7 +385,7 @@ pub fn correlate_ndjson(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ProcContext;
+    use crate::{ActorRef, ProcContext};
 
     fn make_ev(
         session_id: Ulid,

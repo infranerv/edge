@@ -1,6 +1,6 @@
 [package]
 name = "infranerv-ebpf"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 license = "GPL-2.0-only OR BSD-2-Clause"
 description = "InfraNerv kernel-space aya eBPF tracepoint probes (exec, openat/openat2, connect)."
@@ -9,7 +9,7 @@ description = "InfraNerv kernel-space aya eBPF tracepoint probes (exec, openat/o
 
 [dependencies]
 aya-ebpf = "0.3.0"
-infranerv-ebpf-common = { version = "0.1.0", path = "../infranerv-ebpf-common" }
+infranerv-ebpf-common = { version = "0.1.2", path = "../infranerv-ebpf-common" }
 
 [[bin]]
 name = "infranerv-ebpf"

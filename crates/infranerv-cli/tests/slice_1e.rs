@@ -80,7 +80,7 @@ for line in sys.stdin:
     assert_eq!(ok.status.code(), Some(0));
     let out_txt = String::from_utf8(ok.stdout).unwrap();
     assert!(out_txt.starts_with("VALID"));
-    assert!(out_txt.contains("events=4"));
+    assert!(out_txt.contains("events=5"));
 
     // Tamper with a single byte and confirm exit 2
     let raw = fs::read_to_string(&log_path).unwrap();

@@ -10,4 +10,13 @@ cargo +nightly build \
   -Z build-std=core \
   --target-dir "$REPO_ROOT/target"
 
-echo "Built: $REPO_ROOT/target/bpfel-unknown-none/release/infranerv-ebpf"
+OUT="$REPO_ROOT/target/bpfel-unknown-none/release/infranerv-ebpf"
+STAMP="$OUT.src.sha256"
+sha256sum \
+  "$REPO_ROOT/crates/infranerv-ebpf/src/main.rs" \
+  "$REPO_ROOT/crates/infranerv-ebpf-common/src/lib.rs" \
+  "$REPO_ROOT/crates/infranerv-ebpf/Cargo.toml" \
+  > "$STAMP"
+
+echo "Built: $OUT"
+echo "Stamp: $STAMP"
