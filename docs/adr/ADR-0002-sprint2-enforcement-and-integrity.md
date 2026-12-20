@@ -1,8 +1,8 @@
 # ADR-0002: Sprint 2 Enforcement Boundary, Fail-Closed Sensor Handling, and Log Integrity
 
-- **Status:** Proposed
+- **Status:** Accepted (PRs #3–#9 merged at `854a3d7`; items 5–6 carried forward to Sprint 3A)
 - **Date:** 2026-12-20
-- **Baseline:** commit `c17a097` (`fix/sprint2-housekeeping`), Linux `7.0.0-44-generic`
+- **Baseline:** commit `c17a097` (`fix/sprint2-housekeeping`); Sprint 2 closed at `854a3d7` (`main`, PR #9), Linux `7.0.0-44-generic`
 
 ## Context
 
@@ -51,16 +51,16 @@ Additionally, static review identified three unprobed gaps in `crates/infranerv-
 
 5. **Log Integrity Guarantees (`infranerv-protocol::chain`):**
    - Explicitly document the unkeyed SHA-256 chain as **corruption and intra-stream ordering verification** only—not resistance to offline forgery or tail truncation by an adversary with write access to the log.
-   - Add optional keyed authentication (HMAC-SHA256 or Ed25519 key held outside the traced child) plus a signed end-of-stream manifest (`session_id`, `event_count`, `dropped_total`, `head_sha256`) validated by `infranerv session verify`.
+   - Add optional keyed authentication (HMAC-SHA256 or Ed25519 key held outside the traced child) plus a signed end-of-stream manifest (`session_id`, `event_count`, `dropped_total`, `head_sha256`) validated by `infranerv session verify`. **Implementation status:** Sprint 2 PR #7 (`0c8a407`) shipped HMAC-SHA256 + `infranerv.session-manifest/1` for local tamper checks; per `D6` and `ADR-0015`, Sprint 3A adds asymmetric Ed25519/DSSE signing for public offline verification (keeping HMAC optional/local-only).
 
 ## Consequences & Phased Delivery Order
 
-1. **PR 1 — `fix/sprint2-fail-closed-root-and-drops`:** Refuse silent UID 0, unconditional `PR_SET_NO_NEW_PRIVS`, scrubbed child `envp`, fail-closed `truncated`/`read_err` containment handling, and `--strict` failure on `telemetry.events_dropped > 0`.
-2. **PR 2 — `fix/sprint2-redactor-and-policy-parser`:** Boundary-aware `BaselineRedactor` and hardened `policy.rs` parser with regression tests for every Batch 7 & Batch 8 `FALSE_POS` / `BYPASS` case.
-3. **PR 3 — `feat/sprint2-seccomp-boundary`:** Pre-`execve` `seccomp-bpf` filter closing UDP/raw/`io_uring` gaps under strict network policies.
-4. **PR 4 — `feat/sprint2-signed-chain-manifest`:** Optional keyed signing and signed end-of-stream manifest checked by `session verify`.
-5. **PR 5 — `feat/sprint2-ebpf-lsm-paths`:** Kernel `d_path`/LSM path resolution, nested cgroup coverage, abstract `AF_UNIX`, and `sys_exit` return codes.
-6. **PR 6 — `feat/sprint2-adversarial-ci-smoke`:** Automated smoke runner asserting containment, redaction, policy, and drop guarantees on each release.
+1. **PR 1 — `fix/sprint2-fail-closed-root-and-drops` (merged: PR #4, `f701d29`):** Refuse silent UID 0, unconditional `PR_SET_NO_NEW_PRIVS`, scrubbed child `envp`, fail-closed `truncated`/`read_err` containment handling, and `--strict` failure on `telemetry.events_dropped > 0`.
+2. **PR 2 — `fix/sprint2-redactor-and-policy-parser` (merged: PR #5, `4d38740`):** Boundary-aware `BaselineRedactor` and hardened `policy.rs` parser with regression tests for every Batch 7 & Batch 8 `FALSE_POS` / `BYPASS` case.
+3. **PR 3 — `feat/sprint2-seccomp-boundary` (merged: PR #6, `bcca84a`):** Pre-`execve` `seccomp-bpf` filter closing UDP/raw/`io_uring` gaps under strict network policies.
+4. **PR 4 — `feat/sprint2-signed-chain-manifest` (merged: PR #7, `0c8a407`; followed by PR #8 `b3ec515` portability and PR #9 `854a3d7` `--freeze-on-read-err` UX):** Optional keyed signing and signed end-of-stream manifest checked by `session verify`.
+5. **PR 5 — `feat/sprint2-ebpf-lsm-paths` (deferred to Sprint 3A; add `sys_exit` fallback for kernels without BPF LSM):** Kernel `d_path`/LSM path resolution, nested cgroup coverage, abstract `AF_UNIX`, and `sys_exit` return codes.
+6. **PR 6 — `feat/sprint2-adversarial-ci-smoke` (pending — Sprint 3A):** Automated smoke runner asserting containment, redaction, policy, and drop guarantees on each release.
 
 ## Non-Goals
 
