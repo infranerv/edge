@@ -176,8 +176,8 @@ enum Commands {
         /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach or truncated path and exit 2.
         #[arg(long)]
         freeze_on_policy: bool,
-        /// Also freeze on eBPF path/address read_err=true events (may false-positive on cold glibc userspace pages like locale-archive).
-        #[arg(long)]
+        /// Also freeze on eBPF path/address read_err=true events (requires --freeze-on-policy; may false-positive on cold glibc userspace pages like locale-archive).
+        #[arg(long, requires = "freeze_on_policy")]
         freeze_on_read_err: bool,
         /// Reactively freeze the session cgroup if the eBPF ring buffer drops events and exit 2.
         #[arg(long)]
@@ -658,10 +658,17 @@ fn try_main() -> Result<ExitCode> {
                 eprintln!("events written to: {}", path.display());
             }
             if summary.read_err_count > 0 {
-                eprintln!(
-                    "warning: {} event(s) had unreadable kernel pointers (read_err=true); pass --freeze-on-read-err to freeze on them",
-                    summary.read_err_count
-                );
+                if freeze_on_read_err {
+                    eprintln!(
+                        "warning: {} event(s) had unreadable kernel pointers (read_err=true)",
+                        summary.read_err_count
+                    );
+                } else {
+                    eprintln!(
+                        "warning: {} event(s) had unreadable kernel pointers (read_err=true); pass --freeze-on-policy --freeze-on-read-err to freeze on them",
+                        summary.read_err_count
+                    );
+                }
             }
             if let Some(warn) = summary.cleanup_warning {
                 eprintln!("warning: {warn}");
