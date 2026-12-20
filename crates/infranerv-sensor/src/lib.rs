@@ -13,10 +13,10 @@ use aya::Ebpf;
 use aya::maps::{Array, HashMap, PerCpuArray, RingBuf};
 use aya::programs::TracePoint;
 use infranerv_ebpf_common::{
-    AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, DROP_IDX_EXEC,
-    DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT, EVENT_KIND_EXEC, EVENT_KIND_FILE_OPEN,
-    EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, FILTER_MODE_CGROUP_ALLOWLIST, RING_BUF_BYTES,
-    RawEbpfEvent,
+    AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, CONFIG_IDX_SYS_OPENAT,
+    CONFIG_IDX_SYS_OPENAT2, DROP_IDX_EXEC, DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT,
+    EVENT_KIND_EXEC, EVENT_KIND_FILE_OPEN, EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL,
+    FILTER_MODE_CGROUP_ALLOWLIST, RING_BUF_BYTES, RawEbpfEvent,
 };
 use infranerv_protocol::redact::{BaselineRedactor, RedactedEvent};
 use infranerv_protocol::{
@@ -121,6 +121,24 @@ where
             .set(CONFIG_IDX_SELF_PID, &self_pid, 0)
             .map_err(|source| SensorError::Map {
                 name: "CONFIG",
+                source: Box::new(source),
+            })?;
+        let sys_openat = u32::try_from(libc::SYS_openat).map_err(|_| {
+            SensorError::Callback("platform SYS_openat does not fit in u32".to_string())
+        })?;
+        config_map
+            .set(CONFIG_IDX_SYS_OPENAT, &sys_openat, 0)
+            .map_err(|source| SensorError::Map {
+                name: "CONFIG (rebuild eBPF object with scripts/build-ebpf.sh)",
+                source: Box::new(source),
+            })?;
+        let sys_openat2 = u32::try_from(libc::SYS_openat2).map_err(|_| {
+            SensorError::Callback("platform SYS_openat2 does not fit in u32".to_string())
+        })?;
+        config_map
+            .set(CONFIG_IDX_SYS_OPENAT2, &sys_openat2, 0)
+            .map_err(|source| SensorError::Map {
+                name: "CONFIG (rebuild eBPF object with scripts/build-ebpf.sh)",
                 source: Box::new(source),
             })?;
     }

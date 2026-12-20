@@ -18,6 +18,7 @@ pub struct OsInfo {
     pub sysname: String,
     pub release: String,
     pub machine: String,
+    pub distro_name: Option<String>,
     pub kernel_major: u32,
     pub kernel_minor: u32,
     pub kernel_patch: u32,
@@ -57,6 +58,21 @@ pub struct LandlockProbe {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeccompProbe {
+    pub supported: bool,
+    pub arch_supported: bool,
+    pub current_mode: Option<i32>,
+    pub filter_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LsmProbe {
+    pub active: Vec<String>,
+    pub selinux_enforcing: Option<bool>,
+    pub apparmor_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentInstallProbe {
     pub claude_code_detected: bool,
     pub mcp_project_config_detected: bool,
@@ -72,6 +88,8 @@ pub struct DoctorReport {
     pub cgroup_v2: CgroupV2Probe,
     pub ebpf: EbpfProbe,
     pub landlock: LandlockProbe,
+    pub seccomp: SeccompProbe,
+    pub lsm: LsmProbe,
     pub local_agents: AgentInstallProbe,
     pub remediation_hints: Vec<String>,
 }
@@ -85,6 +103,8 @@ pub fn run_diagnostics() -> DoctorReport {
     let cgroup_v2 = probe_cgroup_v2(kernel_tuple);
     let ebpf = probe_ebpf(kernel_tuple);
     let landlock = probe_landlock();
+    let seccomp = probe_seccomp();
+    let lsm = probe_lsm();
     let local_agents = probe_local_agents();
 
     let mut hard_blockers = Vec::new();
@@ -106,7 +126,7 @@ pub fn run_diagnostics() -> DoctorReport {
     if !cgroup_v2.mounted {
         hard_blockers.push("cgroup-v2-not-mounted-at-/sys/fs/cgroup".to_string());
         hints.push(
-            "Boot with systemd.unified_cgroup_hierarchy=1 so /sys/fs/cgroup uses cgroup2fs."
+            "Enable cgroup v2 at /sys/fs/cgroup (systemd: systemd.unified_cgroup_hierarchy=1; OpenRC/Alpine: rc_cgroup_mode=unified)."
                 .to_string(),
         );
     }
@@ -123,6 +143,16 @@ pub fn run_diagnostics() -> DoctorReport {
     }
     if !landlock.supported {
         degraded_reasons.push("landlock-lsm-unavailable".to_string());
+    }
+    if !seccomp.supported {
+        degraded_reasons.push("seccomp-filter-unavailable".to_string());
+    } else if !seccomp.arch_supported {
+        degraded_reasons.push("seccomp-filter-arch-unsupported".to_string());
+    }
+    if lsm.selinux_enforcing == Some(true) {
+        hints.push(
+            "SELinux is enforcing: confined domains may require policy allowances for BPF, cgroup v2 writes, or traced exec.".to_string(),
+        );
     }
 
     let coverage_tier = if !hard_blockers.is_empty() {
@@ -144,6 +174,8 @@ pub fn run_diagnostics() -> DoctorReport {
         cgroup_v2,
         ebpf,
         landlock,
+        seccomp,
+        lsm,
         local_agents,
         remediation_hints: hints,
     }
@@ -165,15 +197,42 @@ fn probe_os() -> OsInfo {
         ("unknown".into(), "0.0.0".into(), "unknown".into())
     };
 
+    let distro_name = fs::read_to_string("/etc/os-release")
+        .or_else(|_| fs::read_to_string("/usr/lib/os-release"))
+        .ok()
+        .and_then(|raw| parse_os_release_pretty_name(&raw));
+
     let (kernel_major, kernel_minor, kernel_patch) = parse_kernel_release(&release);
     OsInfo {
         sysname,
         release,
         machine,
+        distro_name,
         kernel_major,
         kernel_minor,
         kernel_patch,
     }
+}
+
+fn parse_os_release_pretty_name(raw: &str) -> Option<String> {
+    let mut fallback_name = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let unquoted = val.trim_matches(['"', '\'']).trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        } else if fallback_name.is_none()
+            && let Some(val) = trimmed.strip_prefix("NAME=")
+        {
+            let unquoted = val.trim_matches(['"', '\'']).trim();
+            if !unquoted.is_empty() {
+                fallback_name = Some(unquoted.to_string());
+            }
+        }
+    }
+    fallback_name
 }
 
 fn cstr_array_to_string(buf: &[libc::c_char]) -> String {
@@ -283,6 +342,76 @@ fn probe_landlock() -> LandlockProbe {
     }
 }
 
+fn probe_seccomp() -> SeccompProbe {
+    const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+    let action = SECCOMP_RET_ERRNO;
+    // SAFETY: Non-mutating query checking whether the kernel supports SECCOMP_RET_ERRNO.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_GET_ACTION_AVAIL,
+            0 as libc::c_uint,
+            (&raw const action).cast::<libc::c_void>(),
+        )
+    };
+
+    let status = fs::read_to_string("/proc/self/status").ok();
+    let current_mode = status.as_deref().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Seccomp:"))
+            .and_then(|v| v.trim().parse::<i32>().ok())
+    });
+    let filter_count = status.as_deref().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+    });
+
+    SeccompProbe {
+        supported: rc == 0 || filter_count.is_some(),
+        arch_supported: cfg!(any(target_arch = "x86_64", target_arch = "aarch64")),
+        current_mode,
+        filter_count,
+    }
+}
+
+fn probe_lsm() -> LsmProbe {
+    let active = fs::read_to_string("/sys/kernel/security/lsm")
+        .ok()
+        .map(|raw| {
+            raw.trim()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let selinux_enforcing = fs::read_to_string("/sys/fs/selinux/enforce")
+        .ok()
+        .and_then(|raw| match raw.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        });
+
+    let apparmor_enabled = fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+        .ok()
+        .and_then(|raw| match raw.trim() {
+            "Y" | "y" | "1" => Some(true),
+            "N" | "n" | "0" => Some(false),
+            _ => None,
+        });
+
+    LsmProbe {
+        active,
+        selinux_enforcing,
+        apparmor_enabled,
+    }
+}
+
 fn probe_local_agents() -> AgentInstallProbe {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let exists_in_home = |rel: &str| home.as_ref().map(|h| h.join(rel).exists()).unwrap_or(false);
@@ -300,9 +429,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ubuntu_kernel_release_strings() {
+    fn parses_cross_distro_kernel_release_strings() {
         assert_eq!(parse_kernel_release("7.0.0-44-generic"), (7, 0, 0));
         assert_eq!(parse_kernel_release("6.8.12+custom"), (6, 8, 12));
+        assert_eq!(
+            parse_kernel_release("5.14.0-427.13.1.el9_4.x86_64"),
+            (5, 14, 0)
+        );
+        assert_eq!(
+            parse_kernel_release("6.1.102-111.182.amzn2023.aarch64"),
+            (6, 1, 102)
+        );
+        assert_eq!(parse_kernel_release("6.6.56-0-lts"), (6, 6, 56));
+    }
+
+    #[test]
+    fn parses_os_release_pretty_name_and_fallback() {
+        let rhel = "NAME=\"Rocky Linux\"\nPRETTY_NAME=\"Rocky Linux 9.4 (Blue Onyx)\"\n";
+        assert_eq!(
+            parse_os_release_pretty_name(rhel).as_deref(),
+            Some("Rocky Linux 9.4 (Blue Onyx)")
+        );
+        let minimal = "NAME=Alpine Linux\n";
+        assert_eq!(
+            parse_os_release_pretty_name(minimal).as_deref(),
+            Some("Alpine Linux")
+        );
     }
 
     #[test]
