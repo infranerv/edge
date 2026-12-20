@@ -22,6 +22,7 @@ use infranerv_protocol::{
 };
 use infranerv_sensor::format_rfc3339_utc;
 use infranerv_sensor::landlock::LandlockConfig;
+use infranerv_sensor::seccomp::SeccompConfig;
 use infranerv_sensor::trace::{TraceConfig, run_trace};
 use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
@@ -155,6 +156,15 @@ enum Commands {
         /// Enforce Landlock ABI v4+ outbound TCP port allowlist (denies all ports except --allow-tcp-port).
         #[arg(long)]
         landlock_block_tcp: bool,
+        /// Enforce pre-execve seccomp-bpf filter blocking UDP/raw/non-TCP sockets and io_uring_* syscalls.
+        #[arg(long)]
+        seccomp_strict_net: bool,
+        /// Enforce pre-execve seccomp-bpf filter blocking io_uring_setup/enter/register syscalls.
+        #[arg(long)]
+        seccomp_block_io_uring: bool,
+        /// Also block AF_UNIX in socket()/socketpair() via seccomp-bpf.
+        #[arg(long)]
+        seccomp_block_unix: bool,
         /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach or truncated path and exit 2.
         #[arg(long)]
         freeze_on_policy: bool,
@@ -337,6 +347,9 @@ fn try_main() -> Result<ExitCode> {
             policy,
             landlock,
             landlock_block_tcp,
+            seccomp_strict_net,
+            seccomp_block_io_uring,
+            seccomp_block_unix,
             freeze_on_policy,
             freeze_on_read_err,
             freeze_on_drop,
@@ -362,6 +375,21 @@ fn try_main() -> Result<ExitCode> {
                 } else {
                     None
                 };
+                let seccomp_cfg =
+                    if seccomp_strict_net || seccomp_block_io_uring || seccomp_block_unix {
+                        Some(SeccompConfig {
+                            block_io_uring: seccomp_block_io_uring,
+                            block_non_tcp_sockets: seccomp_strict_net,
+                            block_unix_sockets: seccomp_block_unix,
+                        })
+                    } else {
+                        None
+                    };
+                if landlock_block_tcp && !seccomp_strict_net {
+                    eprintln!(
+                        "note: --landlock-block-tcp restricts TCP only; UDP, raw sockets, and io_uring remain allowed without --seccomp-strict-net"
+                    );
+                }
                 let freeze_policy = if freeze_on_policy {
                     let compiled = policy_spec.compile().context("invalid freeze policy")?;
                     if compiled.canary_paths.is_empty() && compiled.denied_cidrs.is_empty() {
@@ -396,6 +424,7 @@ fn try_main() -> Result<ExitCode> {
                     session_id: Some(resolved_sid),
                     keep_root,
                     landlock: landlock_cfg,
+                    seccomp: seccomp_cfg,
                     freeze_policy,
                     freeze_on_drop,
                     freeze_on_read_err,

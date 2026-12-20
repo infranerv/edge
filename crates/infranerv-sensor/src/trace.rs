@@ -17,6 +17,9 @@ use thiserror::Error;
 use ulid::Ulid;
 
 use crate::landlock::{LandlockConfig, apply_ruleset_fd_in_child, build_ruleset};
+use crate::seccomp::{
+    SeccompConfig, SockFilter, apply_seccomp_in_child, build_filter as build_seccomp_filter,
+};
 use crate::{ProbeConfig, SensorError, run_probe_session};
 
 const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
@@ -51,6 +54,7 @@ pub struct TraceConfig {
     pub session_id: Option<Ulid>,
     pub keep_root: bool,
     pub landlock: Option<LandlockConfig>,
+    pub seccomp: Option<SeccompConfig>,
     pub freeze_policy: Option<CompiledPolicy>,
     pub freeze_on_drop: bool,
     pub freeze_on_read_err: bool,
@@ -318,14 +322,22 @@ where
         &probe_cfg,
         || {
             let raw_ruleset_fd = ruleset_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let seccomp_filter = match cfg.seccomp.as_ref() {
+                Some(sc) => build_seccomp_filter(sc).map_err(|e| {
+                    SensorError::Callback(format!("seccomp filter build failed: {e}"))
+                })?,
+                None => None,
+            };
             let (child_pid, go_wr, err_rd) = spawn_gated_child(
                 &exe_path,
                 command,
                 session_id,
                 drop_ids,
                 raw_ruleset_fd,
+                seccomp_filter.as_deref(),
                 stdout_to_stderr,
             )?;
+            drop(seccomp_filter);
             // Parent no longer needs the Landlock ruleset fd after fork().
             drop(ruleset_fd.take());
             root_pid = u32::try_from(child_pid).unwrap_or(0);
@@ -645,14 +657,33 @@ where
     Ok(c_env)
 }
 
+#[derive(Clone, Copy)]
+struct SeccompRaw {
+    ptr: *const SockFilter,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ChildContainment {
+    drop_ids: Option<DropIds>,
+    ruleset_fd: libc::c_int,
+    seccomp_raw: Option<SeccompRaw>,
+    stdout_to_stderr: bool,
+}
+
 fn spawn_gated_child(
     exe_path: &Path,
     command: &[String],
     session_id: Ulid,
     drop_ids: Option<DropIds>,
     ruleset_fd: libc::c_int,
+    seccomp_filter: Option<&[SockFilter]>,
     stdout_to_stderr: bool,
 ) -> Result<(libc::pid_t, OwnedFd, OwnedFd), SensorError> {
+    let seccomp_raw = seccomp_filter.map(|f| SeccompRaw {
+        ptr: f.as_ptr(),
+        len: f.len(),
+    });
     let c_exe = CString::new(exe_path.as_os_str().as_bytes())
         .map_err(|_| SensorError::Callback("executable path contains NUL byte".into()))?;
 
@@ -709,9 +740,12 @@ fn spawn_gated_child(
                 arg_ptrs.as_ptr(),
                 env_ptrs.as_ptr(),
                 pipes,
-                drop_ids,
-                ruleset_fd,
-                stdout_to_stderr,
+                ChildContainment {
+                    drop_ids,
+                    ruleset_fd,
+                    seccomp_raw,
+                    stdout_to_stderr,
+                },
             )
         };
     }
@@ -726,10 +760,14 @@ unsafe fn child_entry(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
     pipes: ChildPipes,
-    drop_ids: Option<DropIds>,
-    ruleset_fd: libc::c_int,
-    stdout_to_stderr: bool,
+    containment: ChildContainment,
 ) -> ! {
+    let ChildContainment {
+        drop_ids,
+        ruleset_fd,
+        seccomp_raw,
+        stdout_to_stderr,
+    } = containment;
     unsafe {
         libc::close(pipes.go_wr);
         libc::close(pipes.err_rd);
@@ -793,6 +831,15 @@ unsafe fn child_entry(
 
         if ruleset_fd >= 0
             && let Err(errno) = apply_ruleset_fd_in_child(ruleset_fd)
+        {
+            let buf = errno.to_ne_bytes();
+            let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
+            let _ = libc::close(pipes.err_wr);
+            libc::_exit(126);
+        }
+
+        if let Some(sc) = seccomp_raw
+            && let Err(errno) = apply_seccomp_in_child(sc.ptr, sc.len)
         {
             let buf = errno.to_ne_bytes();
             let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
