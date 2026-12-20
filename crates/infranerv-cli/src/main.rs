@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use infranerv_doctor::{CoverageTier, run_diagnostics};
 use infranerv_protocol::canonical::admit_and_canonicalize_raw;
-use infranerv_protocol::chain::{SessionChainer, verify_session_ndjson};
+use infranerv_protocol::chain::{
+    ChainSigningKey, SessionChainer, SessionManifest, verify_session_ndjson_with_options,
+};
 use infranerv_protocol::correlate::correlate_ndjson;
 use infranerv_protocol::mcp::{PolicyFinding, SessionEmitter};
 use infranerv_protocol::policy::PolicySpec;
@@ -165,6 +167,12 @@ enum Commands {
         /// Also block AF_UNIX in socket()/socketpair() via seccomp-bpf.
         #[arg(long)]
         seccomp_block_unix: bool,
+        /// Path to a hex HMAC-SHA256 signing key (>= 32 bytes) to authenticate chain events and manifest.
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Output path for the end-of-stream session manifest (defaults to <output>.manifest.json with --sign-key).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach or truncated path and exit 2.
         #[arg(long)]
         freeze_on_policy: bool,
@@ -264,10 +272,22 @@ enum EventAction {
 
 #[derive(Subcommand)]
 enum SessionAction {
-    /// Verify RFC 8785 admission, single session_id, monotonic seq, and SHA-256 hash chain across an NDJSON log.
+    /// Verify RFC 8785 admission, single session_id, monotonic seq, SHA-256 chain, and optional HMAC/manifest.
     Verify {
         /// Path to an NDJSON session log file.
         file: PathBuf,
+        /// Path to the hex HMAC-SHA256 signing key file used to verify chain_mac and manifest_mac.
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Path to an end-of-stream session manifest JSON file (detects tail truncation and drop-count edits).
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Generate a fresh 256-bit (64 hex char) HMAC-SHA256 session signing key with 0600 permissions.
+    Keygen {
+        /// Destination path for the new signing key (refuses to overwrite existing files).
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -350,6 +370,8 @@ fn try_main() -> Result<ExitCode> {
             seccomp_strict_net,
             seccomp_block_io_uring,
             seccomp_block_unix,
+            sign_key,
+            manifest,
             freeze_on_policy,
             freeze_on_read_err,
             freeze_on_drop,
@@ -409,9 +431,43 @@ fn try_main() -> Result<ExitCode> {
                 {
                     bail!("output directory does not exist: '{}'", parent.display());
                 }
+                let signing_key = match sign_key.as_deref() {
+                    Some(path) => Some(load_signing_key(path)?),
+                    None => None,
+                };
+                let manifest_path = manifest.or_else(|| {
+                    if signing_key.is_some() {
+                        output.as_deref().map(default_manifest_path)
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(out_p), Some(man_p)) = (output.as_deref(), manifest_path.as_deref())
+                    && out_p == man_p
+                {
+                    bail!("--manifest path must differ from --output path");
+                }
+                if let Some(parent) = manifest_path
+                    .as_deref()
+                    .and_then(std::path::Path::parent)
+                    .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
+                {
+                    bail!(
+                        "manifest output directory does not exist: '{}'",
+                        parent.display()
+                    );
+                }
+                if signing_key.is_some() && manifest_path.is_none() {
+                    eprintln!(
+                        "note: --sign-key without --output or --manifest signs events inline but writes no end-of-stream manifest"
+                    );
+                }
                 let mut file_writer: Option<BufWriter<File>> = None;
                 let mut open_err: Option<anyhow::Error> = None;
-                let mut chainer = SessionChainer::new();
+                let mut chainer = match signing_key {
+                    Some(k) => SessionChainer::new_signed(k),
+                    None => SessionChainer::new(),
+                };
                 let mut last_seq: u64 = 0;
                 let mut dropped_total: u64 = 0;
                 let stdout = io::stdout();
@@ -470,15 +526,23 @@ fn try_main() -> Result<ExitCode> {
                 }
                 let summary =
                     run_res.map_err(|err| anyhow::anyhow!("trace session failed: {err}"))?;
-                Ok((summary, file_writer, chainer, last_seq, dropped_total))
+                Ok((
+                    summary,
+                    file_writer,
+                    chainer,
+                    last_seq,
+                    dropped_total,
+                    manifest_path,
+                ))
             })();
-            let (summary, mut file_writer, mut chainer, last_seq, dropped_total) = match launch {
-                Ok(ok) => ok,
-                Err(err) => {
-                    eprintln!("trace error: {err}");
-                    return Ok(ExitCode::from(125));
-                }
-            };
+            let (summary, mut file_writer, mut chainer, last_seq, dropped_total, manifest_path) =
+                match launch {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        eprintln!("trace error: {err}");
+                        return Ok(ExitCode::from(125));
+                    }
+                };
             let stdout = io::stdout();
 
             if file_writer.is_none()
@@ -548,6 +612,18 @@ fn try_main() -> Result<ExitCode> {
 
             if let Some(mut writer) = file_writer {
                 writer.flush().context("failed to flush trace output")?;
+            }
+
+            if let Some(mpath) = manifest_path {
+                if chainer.count() > 0 {
+                    let manifest_obj = chainer
+                        .build_manifest(summary.session_id, dropped_total)
+                        .context("failed to build session manifest")?;
+                    write_manifest_file(&mpath, &manifest_obj)?;
+                    eprintln!("manifest written to: {}", mpath.display());
+                } else {
+                    eprintln!("warning: no events captured; skipping manifest write");
+                }
             }
 
             let counts = summary
@@ -683,15 +759,64 @@ fn try_main() -> Result<ExitCode> {
             }
         },
         Commands::Session { action } => match action {
-            SessionAction::Verify { file } => {
+            SessionAction::Verify {
+                file,
+                key_file,
+                manifest,
+            } => {
                 let raw = fs::read_to_string(&file)
                     .with_context(|| format!("failed to read session log '{}'", file.display()))?;
-                match verify_session_ndjson(&raw) {
+                let signing_key = match key_file.as_deref() {
+                    Some(path) => Some(load_signing_key(path)?),
+                    None => None,
+                };
+                let manifest_obj = match manifest.as_deref() {
+                    Some(path) => {
+                        let mraw = fs::read_to_string(path).with_context(|| {
+                            format!("failed to read manifest file '{}'", path.display())
+                        })?;
+                        match serde_json::from_str::<SessionManifest>(&mraw) {
+                            Ok(m) => Some(m),
+                            Err(err) => {
+                                eprintln!("INVALID  line 0: invalid manifest JSON: {err}");
+                                return Ok(ExitCode::from(2));
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                match verify_session_ndjson_with_options(
+                    &raw,
+                    signing_key.as_ref(),
+                    manifest_obj.as_ref(),
+                ) {
                     Ok(summary) => {
+                        let mac_label = if summary.mac_verified {
+                            "verified"
+                        } else if summary.has_mac_fields {
+                            "unverified"
+                        } else {
+                            "none"
+                        };
+                        let man_label = if summary.manifest_verified {
+                            "verified"
+                        } else {
+                            "none"
+                        };
                         println!(
-                            "VALID  events={}  session_id={}  head_sha256={}",
-                            summary.events_verified, summary.session_id, summary.head_sha256
+                            "VALID  events={}  session_id={}  mac={}  manifest={}  dropped={}  head_sha256={}",
+                            summary.events_verified,
+                            summary.session_id,
+                            mac_label,
+                            man_label,
+                            summary.dropped_total,
+                            summary.head_sha256
                         );
+                        if summary.has_mac_fields && !summary.mac_verified {
+                            eprintln!(
+                                "note: log contains chain_mac fields; pass --key-file to verify authenticity"
+                            );
+                        }
                         Ok(ExitCode::SUCCESS)
                     }
                     Err(err) => {
@@ -699,6 +824,25 @@ fn try_main() -> Result<ExitCode> {
                         Ok(ExitCode::from(2))
                     }
                 }
+            }
+            SessionAction::Keygen { output } => {
+                let key_bytes = generate_random_key_bytes()?;
+                let key_hex = hex::encode(key_bytes);
+                let key = ChainSigningKey::from_bytes(key_bytes.to_vec())
+                    .context("failed to derive key_id")?;
+                write_new_secret_file(
+                    &output,
+                    &format!(
+                        "{key_hex}
+"
+                    ),
+                )?;
+                eprintln!(
+                    "generated signing key key_id={} path={}",
+                    key.key_id(),
+                    output.display()
+                );
+                Ok(ExitCode::SUCCESS)
             }
         },
     }
@@ -764,6 +908,114 @@ fn fchown_to_sudo_owner(file: &File) {
     }
     // SAFETY: file.as_raw_fd() is a valid open descriptor owned by `file`.
     let _ = unsafe { fchown(file.as_raw_fd(), uid, gid) };
+}
+
+fn default_manifest_path(output: &std::path::Path) -> PathBuf {
+    let mut os = output.as_os_str().to_os_string();
+    os.push(".manifest.json");
+    PathBuf::from(os)
+}
+
+fn load_signing_key(path: &std::path::Path) -> Result<ChainSigningKey> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let (mut file, meta) = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to open signing key '{}'", path.display()))?;
+        let m = f
+            .metadata()
+            .with_context(|| format!("failed to stat signing key '{}'", path.display()))?;
+        if !m.file_type().is_file() {
+            anyhow::bail!(
+                "signing key path '{}' is not a regular file",
+                path.display()
+            );
+        }
+        if (m.permissions().mode() & 0o077) != 0 {
+            eprintln!(
+                "warning: signing key '{}' is group/world-accessible (mode {:04o}; recommend 0600)",
+                path.display(),
+                m.permissions().mode() & 0o777
+            );
+        }
+        (f, m)
+    };
+    #[cfg(not(unix))]
+    let (mut file, meta) = {
+        let f = File::open(path)
+            .with_context(|| format!("failed to open signing key '{}'", path.display()))?;
+        let m = f
+            .metadata()
+            .with_context(|| format!("failed to stat signing key '{}'", path.display()))?;
+        (f, m)
+    };
+    if meta.len() > 4096 {
+        anyhow::bail!(
+            "signing key file '{}' exceeds 4096 bytes ({})",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("failed to read signing key '{}'", path.display()))?;
+    ChainSigningKey::from_hex_trimmed(&raw)
+        .with_context(|| format!("invalid signing key in '{}'", path.display()))
+}
+
+fn generate_random_key_bytes() -> Result<[u8; 32]> {
+    use std::io::Read as _;
+    let mut f = File::open("/dev/urandom").context("failed to open /dev/urandom")?;
+    let mut buf = [0u8; 32];
+    f.read_exact(&mut buf)
+        .context("failed to read 32 random bytes from /dev/urandom")?;
+    Ok(buf)
+}
+
+fn write_new_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to create signing key '{}'", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("failed to create signing key '{}'", path.display()))?;
+    #[cfg(target_os = "linux")]
+    fchown_to_sudo_owner(&file);
+    file.write_all(content.as_bytes())
+        .with_context(|| format!("failed to write signing key '{}'", path.display()))?;
+    file.flush()
+        .with_context(|| format!("failed to flush signing key '{}'", path.display()))?;
+    Ok(())
+}
+
+fn write_manifest_file(path: &PathBuf, manifest: &SessionManifest) -> Result<()> {
+    let mut file = create_user_owned_file(path)?;
+    let encoded = serde_json::to_string_pretty(manifest).context("failed to serialize manifest")?;
+    file.write_all(encoded.as_bytes())
+        .and_then(|()| {
+            file.write_all(
+                b"
+",
+            )
+        })
+        .and_then(|()| file.flush())
+        .with_context(|| format!("failed to write manifest '{}'", path.display()))?;
+    Ok(())
 }
 
 fn resolve_session_id(explicit: Option<String>) -> Result<Ulid> {
