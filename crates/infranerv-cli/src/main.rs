@@ -1772,6 +1772,9 @@ fn print_doctor_table(report: &infranerv_doctor::DoctorReport) {
     println!("InfraNerv Host Diagnostics");
     println!("===========================");
     println!("Coverage Tier   : {tier_label}");
+    if let Some(distro) = &report.os.distro_name {
+        println!("OS / Distro     : {distro}");
+    }
     println!(
         "Kernel / Arch   : {} ({}.{}.{}) / {}",
         report.os.release,
@@ -1803,6 +1806,35 @@ fn print_doctor_table(report: &infranerv_doctor::DoctorReport) {
         "Landlock LSM    : supported={} (ABI v{})",
         report.landlock.supported, report.landlock.abi_version
     );
+    println!(
+        "Seccomp Filter  : supported={} (arch_supported={}, mode={}, filters={})",
+        report.seccomp.supported,
+        report.seccomp.arch_supported,
+        report
+            .seccomp
+            .current_mode
+            .map_or_else(|| "unknown".to_string(), |m| m.to_string()),
+        report
+            .seccomp
+            .filter_count
+            .map_or_else(|| "unknown".to_string(), |n| n.to_string())
+    );
+    let lsm_list = if report.lsm.active.is_empty() {
+        "none".to_string()
+    } else {
+        report.lsm.active.join(",")
+    };
+    let selinux = match report.lsm.selinux_enforcing {
+        Some(true) => "enforcing",
+        Some(false) => "permissive",
+        None => "absent",
+    };
+    let apparmor = match report.lsm.apparmor_enabled {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "absent",
+    };
+    println!("Active LSMs     : {lsm_list} (selinux={selinux}, apparmor={apparmor})");
     println!(
         "Local Agents    : claude_code={}, .mcp.json={}, cursor={}, codex={}",
         report.local_agents.claude_code_detected,

@@ -14,7 +14,8 @@ use aya_ebpf::macros::{map, tracepoint};
 use aya_ebpf::maps::{Array, HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::TracePointContext;
 use infranerv_ebpf_common::{
-    RawEbpfEvent, AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID, DROP_IDX_EXEC,
+    RawEbpfEvent, AF_INET, AF_INET6, AF_UNIX, CONFIG_IDX_MODE, CONFIG_IDX_SELF_PID,
+    CONFIG_IDX_SYS_OPENAT, CONFIG_IDX_SYS_OPENAT2, CONFIG_MAP_ENTRIES, DROP_IDX_EXEC,
     DROP_IDX_FILE_OPEN, DROP_IDX_NET_CONNECT, DROP_MAP_ENTRIES, EVENT_KIND_EXEC,
     EVENT_KIND_FILE_OPEN, EVENT_KIND_NET_CONNECT, FILTER_MODE_ALL, MAX_PATH_LEN, RING_BUF_BYTES,
 };
@@ -26,7 +27,7 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
 static TARGET_CGROUPS: HashMap<u64, u8> = HashMap::with_max_entries(1024, 0);
 
 #[map]
-static CONFIG: Array<u32> = Array::with_max_entries(2, 0);
+static CONFIG: Array<u32> = Array::with_max_entries(CONFIG_MAP_ENTRIES, 0);
 
 #[map]
 static DROPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(DROP_MAP_ENTRIES, 0);
@@ -84,7 +85,7 @@ fn try_sched_process_exec(ctx: TracePointContext) -> Result<(), i64> {
         return Ok(());
     }
 
-    // Kernel 7.0 format: __data_loc filename @ 8, pid @ 12, old_pid @ 16
+    // Standard 64-bit Linux format: __data_loc filename @ 8, pid @ 12, old_pid @ 16
     let data_loc = unsafe { ctx.read_at::<u32>(8)? };
     let old_pid = unsafe { ctx.read_at::<i32>(16)? };
     let offset = (data_loc & 0xFFFF) as usize;
@@ -118,9 +119,6 @@ fn try_sched_process_exec(ctx: TracePointContext) -> Result<(), i64> {
     Ok(())
 }
 
-const SYS_OPENAT: i64 = 257;
-const SYS_OPENAT2: i64 = 437;
-
 #[tracepoint(category = "raw_syscalls", name = "sys_enter")]
 pub fn sys_enter(ctx: TracePointContext) -> u32 {
     let _ = try_sys_enter_open(ctx);
@@ -130,10 +128,13 @@ pub fn sys_enter(ctx: TracePointContext) -> u32 {
 #[inline(always)]
 fn try_sys_enter_open(ctx: TracePointContext) -> Result<(), i64> {
     // raw_syscalls/sys_enter format: long id @ 8, unsigned long args[6] @ 16
+    // Syscall numbers are supplied via CONFIG by userspace so one bpfel object works on x86_64 and aarch64.
     let nr = unsafe { ctx.read_at::<i64>(8)? };
-    let is_openat2 = if nr == SYS_OPENAT {
+    let openat_nr = CONFIG.get(CONFIG_IDX_SYS_OPENAT).copied().unwrap_or(0);
+    let openat2_nr = CONFIG.get(CONFIG_IDX_SYS_OPENAT2).copied().unwrap_or(0);
+    let is_openat2 = if openat_nr != 0 && nr == openat_nr as i64 {
         false
-    } else if nr == SYS_OPENAT2 {
+    } else if openat2_nr != 0 && nr == openat2_nr as i64 {
         true
     } else {
         return Ok(());
@@ -206,7 +207,7 @@ fn try_connect(ctx: TracePointContext) -> Result<(), i64> {
         return Ok(());
     }
 
-    // Kernel 7.0 format: fd @ 16, uservaddr @ 24, addrlen @ 32
+    // Standard 64-bit Linux format: fd @ 16, uservaddr @ 24, addrlen @ 32
     let fd = unsafe { ctx.read_at::<u64>(16)? } as i32;
     let addr_ptr = unsafe { ctx.read_at::<u64>(24)? } as *const u8;
     let addrlen = unsafe { ctx.read_at::<u64>(32)? } as usize;

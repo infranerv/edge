@@ -14,6 +14,9 @@ pub const FILTER_MODE_ALL: u32 = 1;
 
 pub const CONFIG_IDX_MODE: u32 = 0;
 pub const CONFIG_IDX_SELF_PID: u32 = 1;
+pub const CONFIG_IDX_SYS_OPENAT: u32 = 2;
+pub const CONFIG_IDX_SYS_OPENAT2: u32 = 3;
+pub const CONFIG_MAP_ENTRIES: u32 = 4;
 
 pub const DROP_IDX_EXEC: u32 = 0;
 pub const DROP_IDX_FILE_OPEN: u32 = 1;

@@ -64,6 +64,13 @@ pub const DEFAULT_RUNTIME_READ_PATHS: &[&str] = &[
     "/etc/ld.so.cache",
     "/etc/alternatives",
     "/etc/ssl/certs",
+    "/etc/ssl/openssl.cnf",
+    "/etc/pki/tls/certs",
+    "/etc/pki/tls/openssl.cnf",
+    "/etc/pki/ca-trust",
+    "/etc/crypto-policies",
+    "/etc/ca-certificates",
+    "/etc/localtime",
     "/dev/urandom",
     "/dev/zero",
 ];

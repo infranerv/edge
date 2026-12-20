@@ -1,5 +1,31 @@
 use thiserror::Error;
 
+/// Target Linux syscall ABI architecture for classic BPF seccomp filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+}
+
+impl TargetArch {
+    /// Returns the host architecture if supported by the seccomp-bpf builder.
+    #[must_use]
+    pub const fn current() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Some(Self::X86_64)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Some(Self::Aarch64)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            None
+        }
+    }
+}
+
 /// Configuration for the pre-`execve` classic BPF seccomp filter applied to traced children.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeccompConfig {
@@ -26,7 +52,7 @@ impl SeccompConfig {
 
 #[derive(Debug, Error)]
 pub enum SeccompError {
-    #[error("seccomp-bpf filter is currently only implemented for x86_64")]
+    #[error("seccomp-bpf filter is currently only implemented for x86_64 and aarch64")]
     UnsupportedArch,
     #[error("seccomp-bpf jump offset out of range ({dist})")]
     JumpOutOfRange { dist: usize },
@@ -64,60 +90,70 @@ const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
 const BPF_MAXINSNS: usize = 4096;
 
-#[cfg(target_arch = "x86_64")]
-const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
-#[cfg(target_arch = "x86_64")]
-const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-
-#[cfg(target_arch = "x86_64")]
 const OFFSET_NR: u32 = 0;
-#[cfg(target_arch = "x86_64")]
 const OFFSET_ARCH: u32 = 4;
-#[cfg(target_arch = "x86_64")]
 const OFFSET_ARG0: u32 = 16;
-#[cfg(target_arch = "x86_64")]
 const OFFSET_ARG1: u32 = 24;
-#[cfg(target_arch = "x86_64")]
 const OFFSET_ARG2: u32 = 32;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_SOCKET: u32 = 41;
-#[cfg(target_arch = "x86_64")]
-const SYS_SOCKETPAIR: u32 = 53;
-#[cfg(target_arch = "x86_64")]
-const SYS_IO_URING_SETUP: u32 = 425;
-#[cfg(target_arch = "x86_64")]
-const SYS_IO_URING_ENTER: u32 = 426;
-#[cfg(target_arch = "x86_64")]
-const SYS_IO_URING_REGISTER: u32 = 427;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-#[cfg(target_arch = "x86_64")]
 const SOCK_TYPE_MASK: u32 = 0x0F;
-#[cfg(target_arch = "x86_64")]
 const AF_UNIX: u32 = 1;
-#[cfg(target_arch = "x86_64")]
 const AF_INET: u32 = 2;
-#[cfg(target_arch = "x86_64")]
 const AF_INET6: u32 = 10;
-#[cfg(target_arch = "x86_64")]
 const SOCK_STREAM: u32 = 1;
-#[cfg(target_arch = "x86_64")]
 const IPPROTO_TCP: u32 = 6;
 
-#[cfg(target_arch = "x86_64")]
+const EPERM_VAL: u32 = 1;
+
+#[derive(Debug, Clone, Copy)]
+struct ArchSyscalls {
+    audit_arch: u32,
+    reject_x32_bit: bool,
+    sys_socket: u32,
+    sys_socketpair: u32,
+    sys_io_uring_setup: u32,
+    sys_io_uring_enter: u32,
+    sys_io_uring_register: u32,
+}
+
+impl ArchSyscalls {
+    const fn for_arch(arch: TargetArch) -> Self {
+        match arch {
+            TargetArch::X86_64 => Self {
+                audit_arch: 0xC000_003E,
+                reject_x32_bit: true,
+                sys_socket: 41,
+                sys_socketpair: 53,
+                sys_io_uring_setup: 425,
+                sys_io_uring_enter: 426,
+                sys_io_uring_register: 427,
+            },
+            TargetArch::Aarch64 => Self {
+                audit_arch: 0xC000_00B7,
+                reject_x32_bit: false,
+                sys_socket: 198,
+                sys_socketpair: 199,
+                sys_io_uring_setup: 425,
+                sys_io_uring_enter: 426,
+                sys_io_uring_register: 427,
+            },
+        }
+    }
+}
+
 enum Patch {
     Jt(usize),
     Jf(usize),
     Ja(usize),
 }
 
-#[cfg(target_arch = "x86_64")]
 #[derive(Default)]
 struct BpfBuilder {
     insns: Vec<SockFilter>,
 }
 
-#[cfg(target_arch = "x86_64")]
 impl BpfBuilder {
     fn emit(&mut self, code: u16, jt: u8, jf: u8, k: u32) -> usize {
         let idx = self.insns.len();
@@ -170,32 +206,37 @@ impl BpfBuilder {
     }
 }
 
-/// Compiles `cfg` into a classic BPF seccomp filter in the parent process before `fork()`.
+/// Compiles `cfg` into a classic BPF seccomp filter for `arch`.
 /// Returns `Ok(None)` when no seccomp restriction is enabled.
-#[cfg(target_arch = "x86_64")]
-pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, SeccompError> {
+pub fn build_filter_for_arch(
+    cfg: &SeccompConfig,
+    arch: TargetArch,
+) -> Result<Option<Vec<SockFilter>>, SeccompError> {
     if !cfg.is_active() {
         return Ok(None);
     }
 
+    let abi = ArchSyscalls::for_arch(arch);
     let mut b = BpfBuilder::default();
     let mut allow_patches = Vec::new();
     let mut deny_patches = Vec::new();
 
-    // 1. Require native x86_64 syscall ABI.
+    // 1. Require native syscall ABI.
     b.emit(BPF_LD_W_ABS, 0, 0, OFFSET_ARCH);
-    deny_patches.push(b.emit_jne(AUDIT_ARCH_X86_64));
+    deny_patches.push(b.emit_jne(abi.audit_arch));
 
-    // 2. Load syscall number and deny x32 ABI syscalls.
+    // 2. Load syscall number (and deny x32 ABI syscalls on x86_64).
     b.emit(BPF_LD_W_ABS, 0, 0, OFFSET_NR);
-    deny_patches.push(b.emit_jset(X32_SYSCALL_BIT));
+    if abi.reject_x32_bit {
+        deny_patches.push(b.emit_jset(X32_SYSCALL_BIT));
+    }
 
     // 3. Deny io_uring_* syscalls so async ops cannot bypass syscall-entry probes or socket rules.
     if cfg.effective_block_io_uring() {
         for nr in [
-            SYS_IO_URING_SETUP,
-            SYS_IO_URING_ENTER,
-            SYS_IO_URING_REGISTER,
+            abi.sys_io_uring_setup,
+            abi.sys_io_uring_enter,
+            abi.sys_io_uring_register,
         ] {
             deny_patches.push(b.emit_jeq(nr));
         }
@@ -203,7 +244,7 @@ pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, Secc
 
     // 4. Restrict socket(domain, type, protocol).
     if cfg.block_non_tcp_sockets || cfg.block_unix_sockets {
-        let after_socket = b.emit_jne(SYS_SOCKET);
+        let after_socket = b.emit_jne(abi.sys_socket);
         b.emit(BPF_LD_W_ABS, 0, 0, OFFSET_ARG0);
         if cfg.block_unix_sockets {
             deny_patches.push(b.emit_jeq(AF_UNIX));
@@ -236,7 +277,7 @@ pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, Secc
 
     // 5. Restrict socketpair(domain, type, protocol, sv); A still holds `nr` from `after_socket`.
     if cfg.block_non_tcp_sockets || cfg.block_unix_sockets {
-        let after_sp = b.emit_jne(SYS_SOCKETPAIR);
+        let after_sp = b.emit_jne(abi.sys_socketpair);
         b.emit(BPF_LD_W_ABS, 0, 0, OFFSET_ARG0);
         if cfg.block_unix_sockets {
             deny_patches.push(b.emit_jeq(AF_UNIX));
@@ -256,7 +297,7 @@ pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, Secc
     b.emit(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW);
 
     let deny_lbl = b.label();
-    let eperm = u32::try_from(libc::EPERM).unwrap_or(1) & 0xffff;
+    let eperm = u32::try_from(libc::EPERM).unwrap_or(EPERM_VAL) & 0xffff;
     b.emit(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | eperm);
 
     for p in allow_patches {
@@ -272,12 +313,16 @@ pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, Secc
     Ok(Some(b.insns))
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+/// Compiles `cfg` into a classic BPF seccomp filter for the host architecture.
+/// Returns `Ok(None)` when no seccomp restriction is enabled.
 pub fn build_filter(cfg: &SeccompConfig) -> Result<Option<Vec<SockFilter>>, SeccompError> {
     if !cfg.is_active() {
         return Ok(None);
     }
-    Err(SeccompError::UnsupportedArch)
+    let Some(arch) = TargetArch::current() else {
+        return Err(SeccompError::UnsupportedArch);
+    };
+    build_filter_for_arch(cfg, arch)
 }
 
 /// Installs a precompiled seccomp-bpf filter on the calling process.
@@ -319,6 +364,36 @@ pub unsafe fn apply_seccomp_in_child(
 mod tests {
     use super::*;
 
+    fn eval_cbpf(insns: &[SockFilter], arch: u32, nr: u32, args: [u64; 3]) -> u32 {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&nr.to_le_bytes());
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
+        data[16..24].copy_from_slice(&args[0].to_le_bytes());
+        data[24..32].copy_from_slice(&args[1].to_le_bytes());
+        data[32..40].copy_from_slice(&args[2].to_le_bytes());
+
+        let mut pc = 0usize;
+        let mut a = 0u32;
+        loop {
+            let insn = insns[pc];
+            pc += 1;
+            match insn.code {
+                BPF_LD_W_ABS => {
+                    let off = insn.k as usize;
+                    a = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                }
+                BPF_ALU_AND_K => a &= insn.k,
+                BPF_JMP_JA => pc += insn.k as usize,
+                BPF_JMP_JEQ_K => pc += usize::from(if a == insn.k { insn.jt } else { insn.jf }),
+                BPF_JMP_JSET_K => {
+                    pc += usize::from(if (a & insn.k) != 0 { insn.jt } else { insn.jf });
+                }
+                BPF_RET_K => return insn.k,
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+    }
+
     #[test]
     fn uapi_struct_sizes_match_linux_kernel_abi() {
         assert_eq!(std::mem::size_of::<SockFilter>(), 8);
@@ -330,10 +405,93 @@ mod tests {
         assert!(build_filter(&SeccompConfig::default()).unwrap().is_none());
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cross_arch_filters_enforce_rules_on_x86_64_and_aarch64() {
+        let eperm_ret = SECCOMP_RET_ERRNO | (u32::try_from(libc::EPERM).unwrap() & 0xffff);
+        let cfg = SeccompConfig {
+            block_io_uring: false,
+            block_non_tcp_sockets: true,
+            block_unix_sockets: true,
+        };
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let abi = ArchSyscalls::for_arch(arch);
+            let f = build_filter_for_arch(&cfg, arch).unwrap().unwrap();
+            let wrong_arch = match arch {
+                TargetArch::X86_64 => ArchSyscalls::for_arch(TargetArch::Aarch64).audit_arch,
+                TargetArch::Aarch64 => ArchSyscalls::for_arch(TargetArch::X86_64).audit_arch,
+            };
+            assert_eq!(eval_cbpf(&f, wrong_arch, abi.sys_socket, [0; 3]), eperm_ret);
+            if abi.reject_x32_bit {
+                assert_eq!(
+                    eval_cbpf(&f, abi.audit_arch, abi.sys_socket | X32_SYSCALL_BIT, [0; 3]),
+                    eperm_ret
+                );
+            }
+            assert_eq!(
+                eval_cbpf(
+                    &f,
+                    abi.audit_arch,
+                    abi.sys_socket,
+                    [u64::from(AF_INET), u64::from(SOCK_STREAM) | 0o200_0000, 0]
+                ),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_cbpf(
+                    &f,
+                    abi.audit_arch,
+                    abi.sys_socket,
+                    [
+                        u64::from(AF_INET6),
+                        u64::from(SOCK_STREAM),
+                        u64::from(IPPROTO_TCP)
+                    ]
+                ),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_cbpf(
+                    &f,
+                    abi.audit_arch,
+                    abi.sys_socket,
+                    [u64::from(AF_INET), 2, 0]
+                ),
+                eperm_ret
+            );
+            assert_eq!(
+                eval_cbpf(
+                    &f,
+                    abi.audit_arch,
+                    abi.sys_socket,
+                    [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0]
+                ),
+                eperm_ret
+            );
+            assert_eq!(
+                eval_cbpf(
+                    &f,
+                    abi.audit_arch,
+                    abi.sys_socketpair,
+                    [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0]
+                ),
+                eperm_ret
+            );
+            assert_eq!(
+                eval_cbpf(&f, abi.audit_arch, abi.sys_io_uring_setup, [1, 0, 0]),
+                eperm_ret
+            );
+            assert_eq!(
+                eval_cbpf(&f, abi.audit_arch, 257, [0; 3]),
+                SECCOMP_RET_ALLOW
+            );
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn unprivileged_child_enforces_strict_net_and_io_uring_block() {
-        fn run_probe(cfg: &SeccompConfig) -> (i32, i32, i32, i32, i32) {
+        let native_abi = ArchSyscalls::for_arch(TargetArch::current().unwrap());
+        let run_probe = |cfg: &SeccompConfig| -> (i32, i32, i32, i32, i32) {
             let filter = build_filter(cfg).unwrap().expect("active filter");
             let mut fds = [0 as libc::c_int; 2];
             // SAFETY: `fds` is a valid 2-element array.
@@ -379,7 +537,7 @@ mod tests {
                         0,
                     ));
                     let ur_ret = libc::syscall(
-                        libc::c_long::from(SYS_IO_URING_SETUP),
+                        libc::c_long::from(native_abi.sys_io_uring_setup),
                         1u32,
                         std::ptr::null_mut::<libc::c_void>(),
                     );
@@ -418,7 +576,7 @@ mod tests {
                 i32::from_ne_bytes(buf[idx * 4..(idx + 1) * 4].try_into().unwrap())
             };
             (rd(0), rd(1), rd(2), rd(3), rd(4))
-        }
+        };
 
         let strict_net = SeccompConfig {
             block_io_uring: false,
