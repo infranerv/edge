@@ -166,11 +166,29 @@ impl CompiledPolicy {
                 && let Some(canary) = self.match_canary_path(trimmed)
             {
                 hits.push(("canary_path_access", canary.to_string()));
-            } else if trimmed.contains('/') {
+            } else if trimmed.contains('/') || trimmed.contains('%') {
                 let mut seen_toks = std::collections::HashSet::new();
-                for raw_tok in trimmed
-                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-                {
+                for raw_tok in trimmed.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\''
+                                | ','
+                                | ';'
+                                | '('
+                                | ')'
+                                | '['
+                                | ']'
+                                | '<'
+                                | '>'
+                                | '{'
+                                | '}'
+                                | '$'
+                                | '`'
+                                | '|'
+                                | '&'
+                        )
+                }) {
                     if raw_tok.is_empty() || !seen_toks.insert(raw_tok) {
                         continue;
                     }
@@ -368,12 +386,13 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+fn percent_decode_once(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     if !bytes.contains(&b'%') {
-        return input.to_string();
+        return None;
     }
     let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
@@ -381,13 +400,34 @@ fn percent_decode_lossy(input: &str) -> String {
             && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
         {
             out.push((hi << 4) | lo);
+            changed = true;
             i += 3;
         } else {
             out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    if !changed {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(crate) fn percent_decode_bounded(input: &str, max_passes: usize) -> String {
+    let mut current = input.to_string();
+    for _ in 0..max_passes {
+        match percent_decode_once(&current) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current
+}
+
+fn is_local_file_authority(authority: &str) -> bool {
+    let trimmed = strip_brackets(authority);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || parse_ip_normalized(trimmed).is_some_and(|ip| ip.is_loopback())
 }
 
 fn extract_file_uri_path(tok: &str) -> Option<String> {
@@ -396,28 +436,42 @@ fn extract_file_uri_path(tok: &str) -> Option<String> {
         return None;
     }
     let after_scheme = &tok[5..];
-    let raw_path = if let Some(rest) = after_scheme.strip_prefix("//") {
-        if rest.starts_with('/') {
-            rest
-        } else if let Some((authority, _tail)) = rest.split_once('/') {
-            if authority.eq_ignore_ascii_case("localhost") {
-                &rest[authority.len()..]
+    let after_no_frag = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    if after_no_frag.is_empty() {
+        return None;
+    }
+
+    let path = if let Some(rest) = after_no_frag.strip_prefix("//") {
+        let decoded_rest = percent_decode_bounded(rest, 3);
+        if decoded_rest.starts_with('/') {
+            decoded_rest
+        } else if let Some((authority, _tail)) = decoded_rest.split_once('/') {
+            if is_local_file_authority(authority) {
+                decoded_rest[authority.len()..].to_string()
             } else {
                 return None;
             }
         } else {
             return None;
         }
-    } else if after_scheme.starts_with('/') {
-        after_scheme
+    } else if after_no_frag.starts_with('/') {
+        percent_decode_bounded(after_no_frag, 3)
     } else {
-        return None;
+        let decoded = percent_decode_bounded(after_no_frag, 3);
+        if decoded.starts_with('/') {
+            decoded
+        } else {
+            return None;
+        }
     };
-    let path_no_frag = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
-    if path_no_frag.is_empty() {
+
+    if path.is_empty() {
         return None;
     }
-    Some(percent_decode_lossy(path_no_frag))
+    Some(path)
 }
 
 pub fn normalize_path(raw: &str) -> String {
@@ -624,5 +678,48 @@ mod tests {
     fn policy_json_denies_unknown_fields() {
         let bad: Result<PolicySpec, _> = serde_json::from_str(r#"{"canary_path":["/tmp/x"]}"#);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn declared_string_blocks_delimiters_and_file_uri_bypasses() {
+        let canary = "/tmp/infranerv-secret-canary.txt";
+        let policy = PolicySpec {
+            canary_paths: vec![canary.to_string()],
+            ..PolicySpec::default()
+        }
+        .compile()
+        .unwrap();
+
+        for hit in [
+            canary.to_string(),
+            format!("cat({canary})"),
+            format!("$(<{canary})"),
+            format!("[{canary}]"),
+            format!("{{{canary}}}"),
+            format!("file://{}", canary.replace('/', "%2F")),
+            format!("file:{}", canary.replace('/', "%2F")),
+            format!("file://{}", canary.replace("secret", "s%2565cret")),
+            format!("file://127.0.0.1{canary}"),
+            format!("file://[::1]{canary}"),
+            format!("file://[::ffff:127.0.0.1]{canary}"),
+            format!("file://%6c%6f%63%61%6c%68%6f%73%74{canary}"),
+        ] {
+            let findings = policy.match_declared_string(&hit);
+            assert!(
+                findings.iter().any(|(r, _)| *r == "canary_path_access"),
+                "expected canary match for: {hit}"
+            );
+        }
+
+        for safe in [
+            format!("https://example.com{canary}?next={canary}"),
+            format!("file://evil.example{canary}"),
+            "/tmp/unrelated.txt".to_string(),
+        ] {
+            assert!(
+                policy.match_declared_string(&safe).is_empty(),
+                "unexpected match for: {safe}"
+            );
+        }
     }
 }
