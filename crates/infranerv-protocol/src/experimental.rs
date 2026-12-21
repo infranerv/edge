@@ -1,6 +1,8 @@
 //! Structural decoding for the experimental file.open entry subset only.
 //! An attempted open establishes neither access nor the authenticity of any claim.
 
+pub mod integrity;
+
 use crate::canonical::{ExperimentalAdmissionError, admit_experimental_canonical_raw};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
