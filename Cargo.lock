@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "infranerv-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "infranerv-doctor"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "libc",
  "nix",
@@ -350,11 +350,11 @@ dependencies = [
 
 [[package]]
 name = "infranerv-ebpf-common"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "infranerv-protocol"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "hex",
  "serde",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "infranerv-sensor"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "aya",
  "infranerv-ebpf-common",
