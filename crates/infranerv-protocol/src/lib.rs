@@ -1,4 +1,5 @@
 pub mod canonical;
+pub mod experimental;
 pub mod redact;
 
 use std::collections::BTreeMap;
