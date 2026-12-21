@@ -2,6 +2,7 @@
 //! An attempted open establishes neither access nor the authenticity of any claim.
 
 pub mod integrity;
+pub mod segment;
 
 use crate::canonical::{ExperimentalAdmissionError, admit_experimental_canonical_raw};
 
