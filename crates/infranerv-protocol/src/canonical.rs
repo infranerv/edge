@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -13,6 +14,88 @@ pub const MAX_NESTING_DEPTH: usize = 64;
 pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 /// IEEE-754 min safe integer (-(2^53 - 1)) per RFC 7493 I-JSON.
 pub const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+
+const EXPERIMENTAL_MAX_BYTES: usize = 65_536;
+const EXPERIMENTAL_MAX_DEPTH: usize = 24;
+const EXPERIMENTAL_MAX_MEMBERS: usize = 128;
+const EXPERIMENTAL_MAX_ELEMENTS: usize = 256;
+// Provisional budget counting each value and each object name once.
+const EXPERIMENTAL_MAX_TOKENS: usize = 8_192;
+
+/// Structural failures only. No input bytes, decoded names or parser messages escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExperimentalAdmissionError {
+    #[error("input exceeds byte limit")]
+    TooLarge,
+    #[error("input is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("expected a top-level object")]
+    ExpectedObject,
+    #[error("invalid JSON at byte {offset}")]
+    InvalidJson { offset: usize },
+    #[error("container depth exceeds limit")]
+    TooDeep,
+    #[error("object member limit exceeded")]
+    TooManyMembers,
+    #[error("array element limit exceeded")]
+    TooManyElements,
+    #[error("aggregate token limit exceeded")]
+    TooManyTokens,
+    #[error("duplicate object name")]
+    DuplicateName,
+    #[error("expected an integer from 0 through 2147483647")]
+    InvalidNumber,
+    #[error("canonical encoding failed")]
+    Canonicalization,
+    #[error("input differs from canonical encoding")]
+    NonCanonical,
+}
+
+/// Checks experimental JSON syntax and resource limits without changing the input.
+/// Success does not establish event schema validity, provenance or authenticity.
+pub fn admit_experimental_canonical_raw(raw: &[u8]) -> Result<(), ExperimentalAdmissionError> {
+    use ExperimentalAdmissionError as Error;
+
+    if raw.len() > EXPERIMENTAL_MAX_BYTES {
+        return Err(Error::TooLarge);
+    }
+    std::str::from_utf8(raw).map_err(|_| Error::InvalidUtf8)?;
+    if raw.starts_with(b"\xef\xbb\xbf") {
+        return Err(Error::InvalidJson { offset: 0 });
+    }
+
+    let mut scanner = JsonScanner {
+        experimental_tokens_left: Some(EXPERIMENTAL_MAX_TOKENS),
+        ..JsonScanner::new(raw)
+    };
+    scanner.skip_ws();
+    if scanner.peek() != Some(b'{') {
+        return Err(Error::ExpectedObject);
+    }
+    scanner.scan_value(0).map_err(|err| match err {
+        ScanError::Experimental(error) => error,
+        ScanError::Json(_) => Error::InvalidJson {
+            offset: scanner.pos,
+        },
+    })?;
+    scanner.skip_ws();
+    if !scanner.is_eof() {
+        return Err(Error::InvalidJson {
+            offset: scanner.pos,
+        });
+    }
+
+    let value: Value = serde_json::from_slice(raw).map_err(|_| Error::InvalidJson {
+        offset: scanner.pos,
+    })?;
+    let canonical =
+        serde_json_canonicalizer::to_vec(&value).map_err(|_| Error::Canonicalization)?;
+    if canonical != raw {
+        return Err(Error::NonCanonical);
+    }
+    Ok(())
+}
 
 /// Admits raw JSON bytes under fail-closed security rules (size cap, nesting depth,
 /// duplicate object keys including unicode escapes, and IEEE-754 safe integer bounds)
@@ -31,7 +114,10 @@ pub fn admit_and_canonicalize_raw(raw: &[u8]) -> Result<Vec<u8>, ProtocolError> 
     }
 
     let mut scanner = JsonScanner::new(raw);
-    scanner.scan_value(0)?;
+    scanner.scan_value(0).map_err(|err| match err {
+        ScanError::Json(error) => error,
+        ScanError::Experimental(error) => ProtocolError::InvalidJson(error.to_string()),
+    })?;
     scanner.skip_ws();
     if !scanner.is_eof() {
         return Err(ProtocolError::InvalidJson(
@@ -95,14 +181,49 @@ fn validate_value_tree(value: &Value, depth: usize) -> Result<(), ProtocolError>
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ScanError {
+    #[error(transparent)]
+    Json(#[from] ProtocolError),
+    #[error(transparent)]
+    Experimental(#[from] ExperimentalAdmissionError),
+}
+
 struct JsonScanner<'a> {
     src: &'a [u8],
     pos: usize,
+    // None selects the legacy profile.
+    experimental_tokens_left: Option<usize>,
 }
 
 impl<'a> JsonScanner<'a> {
     const fn new(src: &'a [u8]) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            experimental_tokens_left: None,
+        }
+    }
+
+    fn count_token(&mut self) -> Result<(), ExperimentalAdmissionError> {
+        if let Some(left) = &mut self.experimental_tokens_left {
+            *left = left
+                .checked_sub(1)
+                .ok_or(ExperimentalAdmissionError::TooManyTokens)?;
+        }
+        Ok(())
+    }
+
+    fn container_depth(&self, parent: usize) -> Result<usize, ScanError> {
+        if self.experimental_tokens_left.is_some() && parent >= EXPERIMENTAL_MAX_DEPTH {
+            return Err(ExperimentalAdmissionError::TooDeep.into());
+        }
+        Ok(parent
+            .checked_add(1)
+            .filter(|&depth| depth <= MAX_NESTING_DEPTH)
+            .ok_or(ProtocolError::NestingTooDeep {
+                max: MAX_NESTING_DEPTH,
+            })?)
     }
 
     const fn is_eof(&self) -> bool {
@@ -129,29 +250,26 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn scan_value(&mut self, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(ProtocolError::NestingTooDeep {
-                max: MAX_NESTING_DEPTH,
-            });
-        }
+    fn scan_value(&mut self, depth: usize) -> Result<(), ScanError> {
+        self.count_token()?;
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.scan_object(depth + 1),
-            Some(b'[') => self.scan_array(depth + 1),
+            Some(b'{') => self.scan_object(self.container_depth(depth)?),
+            Some(b'[') => self.scan_array(self.container_depth(depth)?),
             Some(b'"') => {
                 let _ = self.scan_string()?;
                 Ok(())
             }
-            Some(b't') => self.expect_literal(b"true"),
-            Some(b'f') => self.expect_literal(b"false"),
-            Some(b'n') => self.expect_literal(b"null"),
+            Some(b't') => self.expect_literal(b"true").map_err(Into::into),
+            Some(b'f') => self.expect_literal(b"false").map_err(Into::into),
+            Some(b'n') => self.expect_literal(b"null").map_err(Into::into),
             Some(b'-' | b'0'..=b'9') => self.scan_number(),
             Some(other) => Err(ProtocolError::InvalidJson(format!(
                 "unexpected byte 0x{other:02x} at offset {}",
                 self.pos
-            ))),
-            None => Err(ProtocolError::InvalidJson("unexpected end of JSON".into())),
+            ))
+            .into()),
+            None => Err(ProtocolError::InvalidJson("unexpected end of JSON".into()).into()),
         }
     }
 
@@ -164,12 +282,7 @@ impl<'a> JsonScanner<'a> {
         Ok(())
     }
 
-    fn scan_object(&mut self, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(ProtocolError::NestingTooDeep {
-                max: MAX_NESTING_DEPTH,
-            });
-        }
+    fn scan_object(&mut self, depth: usize) -> Result<(), ScanError> {
         self.next_byte(); // '{'
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -179,19 +292,26 @@ impl<'a> JsonScanner<'a> {
 
         let mut seen_keys = HashSet::new();
         loop {
+            if self.experimental_tokens_left.is_some()
+                && seen_keys.len() >= EXPERIMENTAL_MAX_MEMBERS
+            {
+                return Err(ExperimentalAdmissionError::TooManyMembers.into());
+            }
+            self.count_token()?;
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(ProtocolError::InvalidJson(
-                    "expected object key string".into(),
-                ));
+                return Err(ProtocolError::InvalidJson("expected object key string".into()).into());
             }
             let key = self.scan_string()?;
-            if !seen_keys.insert(key.clone()) {
-                return Err(ProtocolError::DuplicateKey(key));
+            if let Some(duplicate) = seen_keys.replace(key) {
+                if self.experimental_tokens_left.is_some() {
+                    return Err(ExperimentalAdmissionError::DuplicateName.into());
+                }
+                return Err(ProtocolError::DuplicateKey(duplicate.into_owned()).into());
             }
             self.skip_ws();
             if self.next_byte() != Some(b':') {
-                return Err(ProtocolError::InvalidJson("expected ':' after key".into()));
+                return Err(ProtocolError::InvalidJson("expected ':' after key".into()).into());
             }
             self.scan_value(depth)?;
             self.skip_ws();
@@ -199,20 +319,15 @@ impl<'a> JsonScanner<'a> {
                 Some(b',') => {}
                 Some(b'}') => return Ok(()),
                 _ => {
-                    return Err(ProtocolError::InvalidJson(
-                        "expected ',' or '}' in object".into(),
-                    ));
+                    return Err(
+                        ProtocolError::InvalidJson("expected ',' or '}' in object".into()).into(),
+                    );
                 }
             }
         }
     }
 
-    fn scan_array(&mut self, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_NESTING_DEPTH {
-            return Err(ProtocolError::NestingTooDeep {
-                max: MAX_NESTING_DEPTH,
-            });
-        }
+    fn scan_array(&mut self, depth: usize) -> Result<(), ScanError> {
         self.next_byte(); // '['
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -220,30 +335,38 @@ impl<'a> JsonScanner<'a> {
             return Ok(());
         }
 
+        let mut remaining = EXPERIMENTAL_MAX_ELEMENTS;
         loop {
+            if self.experimental_tokens_left.is_some() {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or(ExperimentalAdmissionError::TooManyElements)?;
+            }
             self.scan_value(depth)?;
             self.skip_ws();
             match self.next_byte() {
                 Some(b',') => {}
                 Some(b']') => return Ok(()),
                 _ => {
-                    return Err(ProtocolError::InvalidJson(
-                        "expected ',' or ']' in array".into(),
-                    ));
+                    return Err(
+                        ProtocolError::InvalidJson("expected ',' or ']' in array".into()).into(),
+                    );
                 }
             }
         }
     }
 
-    fn scan_string(&mut self) -> Result<String, ProtocolError> {
+    fn scan_string(&mut self) -> Result<Cow<'a, str>, ProtocolError> {
         if self.next_byte() != Some(b'"') {
             return Err(ProtocolError::InvalidJson("expected opening quote".into()));
         }
-        let mut out = String::new();
+        // Borrow unescaped strings directly from the bounded input.
+        let mut out = Cow::Borrowed("");
         while let Some(b) = self.next_byte() {
             match b {
                 b'"' => return Ok(out),
                 b'\\' => {
+                    let out = out.to_mut();
                     let esc = self
                         .next_byte()
                         .ok_or_else(|| ProtocolError::InvalidJson("unterminated escape".into()))?;
@@ -308,7 +431,11 @@ impl<'a> JsonScanner<'a> {
                     let slice = std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| {
                         ProtocolError::InvalidJson("invalid UTF-8 in string".into())
                     })?;
-                    out.push_str(slice);
+                    if out.is_empty() {
+                        out = Cow::Borrowed(slice);
+                    } else {
+                        out.to_mut().push_str(slice);
+                    }
                 }
             }
         }
@@ -334,7 +461,7 @@ impl<'a> JsonScanner<'a> {
         Ok(val)
     }
 
-    fn scan_number(&mut self) -> Result<(), ProtocolError> {
+    fn scan_number(&mut self) -> Result<(), ScanError> {
         let start = self.pos;
         let mut is_float = false;
 
@@ -349,15 +476,13 @@ impl<'a> JsonScanner<'a> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(ProtocolError::InvalidJson("invalid JSON number".into())),
+            _ => return Err(ProtocolError::InvalidJson("invalid JSON number".into()).into()),
         }
         if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ProtocolError::InvalidJson(
-                    "expected fractional digit".into(),
-                ));
+                return Err(ProtocolError::InvalidJson("expected fractional digit".into()).into());
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -370,7 +495,7 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(ProtocolError::InvalidJson("expected exponent digit".into()));
+                return Err(ProtocolError::InvalidJson("expected exponent digit".into()).into());
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -380,12 +505,16 @@ impl<'a> JsonScanner<'a> {
         let token = std::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| ProtocolError::InvalidJson("invalid number UTF-8".into()))?;
 
-        if !is_float {
+        if self.experimental_tokens_left.is_some() {
+            if is_float || token.starts_with('-') || token.parse::<i32>().is_err() {
+                return Err(ExperimentalAdmissionError::InvalidNumber.into());
+            }
+        } else if !is_float {
             let parsed: i128 = token
                 .parse()
                 .map_err(|_| ProtocolError::UnsafeInteger(token.to_string()))?;
             if !(i128::from(MIN_SAFE_INT)..=i128::from(MAX_SAFE_INT)).contains(&parsed) {
-                return Err(ProtocolError::UnsafeInteger(token.to_string()));
+                return Err(ProtocolError::UnsafeInteger(token.to_string()).into());
             }
         }
         Ok(())

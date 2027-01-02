@@ -126,6 +126,26 @@ impl SessionEmitter {
         Ok(Self::new(session_id, spec.compile()?))
     }
 
+    pub fn record_server_start_at(
+        &mut self,
+        pid: u32,
+        cmd: &[String],
+        mono_ns: u64,
+    ) -> Result<RedactedEvent, ProtocolError> {
+        let payload = json!({
+            "pid": pid,
+            "executable": cmd.first().map(String::as_str).unwrap_or(""),
+        });
+        self.emit_bounded(
+            EventSource::McpWrap,
+            EvidenceGrade::GatewayObserved,
+            "mcp.server_start",
+            payload,
+            Vec::new(),
+            mono_ns,
+        )
+    }
+
     pub fn record_mcp_frame(
         &mut self,
         direction: &str,

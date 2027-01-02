@@ -1306,6 +1306,15 @@ fn run_mcp_wrap(
     }));
 
     let stdout_shared = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
+    let mut compiled_emitter = compiled_emitter;
+    if let Ok(start_ev) =
+        compiled_emitter.record_server_start_at(child.id(), &server_cmd, monotonic_now_ns())
+        && let Ok(mut sink) = event_sink.lock()
+    {
+        let s = &mut *sink;
+        write_chained_line(&mut s.writer, &mut s.chainer, start_ev.as_event(), true);
+        let _ = s.writer.flush();
+    }
     let emitter = Arc::new(Mutex::new(compiled_emitter));
     let violations = Arc::new(Mutex::new(0usize));
 
